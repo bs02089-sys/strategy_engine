@@ -1,0 +1,28 @@
+name: SOXL Signal Bot
+
+on:
+  schedule:
+    # KST 06:30 (UTC 21:30, 평일 뉴욕 장 마감 후)
+    - cron: '30 21 * * 1-5'
+  workflow_dispatch:
+
+jobs:
+  run-signal:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.14.6'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install yfinance requests pandas
+      - name: Run signal script
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+        run: python soxl_signal_bot.py
