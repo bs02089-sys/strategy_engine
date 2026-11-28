@@ -6,7 +6,7 @@ import yfinance as yf
 # ==============================================================================
 # 1. 설정 (임계값 및 1·2·3차 신호 구간)
 # ==============================================================================
-DISCORD_WEBHOOK_URL = os.getenv("DISCORD_WEBHOOK_URL")
+DISCORD_WEBHOOK = os.getenv("DISCORD_WEBHOOK")
 
 SCORE_THRESHOLDS = {
     "soxx_drawdown_heavy": -0.40,  # SOXX 고점 대비 -40% 이하 (+1.5점)
@@ -131,8 +131,8 @@ def evaluate_signal() -> dict:
 # ==============================================================================
 def send_discord_notification(data: dict):
     """Discord Webhook으로 신호 및 지표 전송"""
-    if not DISCORD_WEBHOOK_URL:
-        print("[Warn] DISCORD_WEBHOOK_URL이 설정되지 않아 알림을 건너땁니다.")
+    if not DISCORD_WEBHOOK:
+        print("[Warn] DISCORD_WEBHOOK이 설정되지 않아 알림을 건너뜁니다.")
         return
 
     score = data["score"]
@@ -155,7 +155,7 @@ def send_discord_notification(data: dict):
         ]
     }
 
-    res = requests.post(DISCORD_WEBHOOK_URL, json=payload, timeout=10)
+    res = requests.post(DISCORD_WEBHOOK, json=payload, timeout=10)
     res.raise_for_status()
     print("[Success] Discord 알림 전송 완료!")
 
