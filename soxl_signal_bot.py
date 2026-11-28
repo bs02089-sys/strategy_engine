@@ -1,11 +1,16 @@
 import os
+from pathlib import Path
+
 import requests
 import pandas as pd
 import yfinance as yf
+from dotenv import load_dotenv
 
 # ==============================================================================
 # 1. 설정 (임계값 및 1·2·3차 신호 구간)
 # ==============================================================================
+
+load_dotenv(dotenv_path=Path(__file__).resolve().parent / ".env")
 DISCORD_WEBHOOK = os.getenv("DISCORD_WEBHOOK")
 
 SCORE_THRESHOLDS = {
