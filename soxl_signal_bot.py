@@ -63,7 +63,7 @@ def _extract_close_series(df: pd.DataFrame, ticker: str) -> pd.Series:
             if ticker in close_obj.columns:
                 s = close_obj[ticker]
             else:
-                s = close_obj.iloc[:, 0] # type: ignore
+                s = close_obj.iloc[:, 0]
         else:
             s = close_obj
     else:
@@ -107,7 +107,7 @@ def download_close_with_retry(
 
 
 def fetch_fear_and_greed() -> Optional[float]:
-    """CNN Fear & Greed Index 조회(실패 시 None 반환)."""
+    """CNN Fear & Greed Index 조회(실패 시 None 반환, 소수점 1자리 반올림)."""
     url = "https://production.dataviz.cnn.io/index/fearandgreed/graphdata"
     headers = {
         "User-Agent": (
@@ -120,7 +120,10 @@ def fetch_fear_and_greed() -> Optional[float]:
         resp.raise_for_status()
         payload = resp.json()
         score = payload.get("fear_and_greed", {}).get("score")
-        return float(score) if score is not None else None
+        if score is None:
+            return None
+        val = float(score)
+        return None if (np.isnan(val) or np.isinf(val)) else round(val, 1)
     except Exception:
         return None
 
@@ -173,15 +176,14 @@ def evaluate_signals() -> dict[str, Any]:
     # ⑥ Daily RSI divergence (최근 20일 가격 신저점 대비 일간 RSI 저점 상승)
     daily_rsi = calc_rsi(soxl_close, length=14)
     recent_prices = soxl_close.tail(20)
-    recent_rsi = daily_rsi.tail(20)
     price_min_idx = recent_prices.idxmin()
     prev_slice = soxl_close.loc[:price_min_idx].tail(20)
     if len(prev_slice) >= 2:
         prev_min_idx = prev_slice.idxmin()
-        prev_price = _to_float(soxl_close.loc[prev_min_idx]) # type: ignore
-        curr_price = _to_float(soxl_close.loc[price_min_idx]) # type: ignore
-        prev_rsi = _to_float(daily_rsi.loc[prev_min_idx]) # type: ignore
-        curr_rsi = _to_float(daily_rsi.loc[price_min_idx]) # type: ignore
+        prev_price = _to_float(soxl_close.loc[prev_min_idx])
+        curr_price = _to_float(soxl_close.loc[price_min_idx])
+        prev_rsi = _to_float(daily_rsi.loc[prev_min_idx])
+        curr_rsi = _to_float(daily_rsi.loc[price_min_idx])
         ind_6 = (curr_price <= prev_price) and (curr_rsi > prev_rsi)
     else:
         ind_6 = False
@@ -211,11 +213,13 @@ def evaluate_signals() -> dict[str, Any]:
 
     status = "바닥 시그널 포착" if (circle_count >= 5 or star_count == 3) else "관망 · 하락 진행 중"
 
+    fg_text = f"{fg_val:.1f}" if fg_val is not None else "N/A"
+
     details = [
         f"{'○' if ind_1 else '×'} ① 90% 이상 하락 (현재 낙폭: {drop_pct:.1f}%)",
         f"{'○' if ind_2 else '×'} ② 8.5m duration",
         f"{'○' if ind_3 else '×'} ③ VIX >30 & 3M max (VIX: {vix_curr:.2f}, 3M최고: {vix_3m_max:.2f})",
-        f"{'○' if ind_4 else '×'} ④ F&G <10 (현재: {fg_val if fg_val is not None else 'N/A'})",
+        f"{'○' if ind_4 else '×'} ④ F&G <10 (현재: {fg_text})",
         f"{'○' if ind_5 else '×'} ⑤ Weekly RSI <=32.1 (현재: {weekly_rsi_curr:.1f})",
         f"{'○' if ind_6 else '×'} ⑥ Daily RSI divergence",
         f"{'○' if ind_7 else '×'} ⑦ 65-75% SOXX retracement (낙폭: {soxx_drop_pct:.1f}%)",
