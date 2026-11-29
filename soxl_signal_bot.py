@@ -1,370 +1,272 @@
+import json
 import os
-from pathlib import Path
-from typing import Any
-import requests
-import pandas as pd
-import yfinance as yf
+import time
+from typing import Any, Optional
 
+import numpy as np
+import pandas as pd
+import requests
+import yfinance as yf
+from dotenv import load_dotenv
+
+load_dotenv()
+
+# GitHub Actions / 로컬 캐시 충돌 방지를 위해 임시 디렉터리 사용
+os.makedirs("/tmp/yfinance_cache", exist_ok=True)
 try:
-    from dotenv import load_dotenv
-    load_dotenv(dotenv_path=Path(__file__).resolve().parent / ".env")
-except ImportError:
+    yf.set_tz_cache_location("/tmp/yfinance_cache")
+except Exception:
     pass
 
-DISCORD_WEBHOOK = os.getenv("DISCORD_WEBHOOK")
-FEAR_GREED_URL = "https://production.dataviz.cnn.io/index/fearandgreed/graphdata"
+DISCORD_WEBHOOK = os.getenv("DISCORD_WEBHOOK", "").strip()
+BOT_USERNAME = "Sean_Bot"
 
 
 def _to_float(val: Any, default: float = 0.0) -> float:
-    """Series / 스칼라 / numpy 값을 안전하게 float으로 변환 (타입 체커 경고 방지)"""
-    if isinstance(val, pd.Series):
+    """Series, 0d/1d 배열, 스칼라 값을 안전하게 float으로 변환합니다."""
+    if val is None:
+        return default
+    if isinstance(val, (pd.Series, pd.Index)):
         if val.empty:
             return default
-        val = val.iloc[0]
-    try:
-        if pd.isna(val):
+        val = val.iloc[-1]
+    elif isinstance(val, np.ndarray):
+        if val.size == 0:
             return default
-    except (TypeError, ValueError):
-        pass
+        val = val.flat[-1]
+    elif isinstance(val, (list, tuple)):
+        if len(val) == 0:
+            return default
+        val = val[-1]
+
     try:
-        return float(val)
+        out = float(val)
+        return default if (np.isnan(out) or np.isinf(out)) else out
     except (TypeError, ValueError):
         return default
 
 
-# ==============================================================================
-# 1. 보조 지표 계산 함수
-# ==============================================================================
-def fetch_fear_and_greed(default: float = 50.0) -> float:
-    """CNN Fear & Greed Index 조회 (조회 실패 시 기본값 반환)"""
+def _extract_close_series(df: pd.DataFrame, ticker: str) -> pd.Series:
+    """단일/멀티인덱스 DataFrame에서 종가 Series를 안전하게 추출합니다."""
+    if df is None or df.empty:
+        return pd.Series(dtype="float64")
+
+    if isinstance(df.columns, pd.MultiIndex):
+        if "Close" in df.columns.get_level_values(0):
+            close_obj = df["Close"]
+        elif "Adj Close" in df.columns.get_level_values(0):
+            close_obj = df["Adj Close"]
+        else:
+            return pd.Series(dtype="float64")
+
+        if isinstance(close_obj, pd.DataFrame):
+            if ticker in close_obj.columns:
+                s = close_obj[ticker]
+            else:
+                s = close_obj.iloc[:, 0] # type: ignore
+        else:
+            s = close_obj
+    else:
+        col = "Close" if "Close" in df.columns else ("Adj Close" if "Adj Close" in df.columns else None)
+        if col is None:
+            return pd.Series(dtype="float64")
+        s = df[col]
+
+    return pd.to_numeric(s, errors="coerce").dropna()
+
+
+def download_close_with_retry(
+    ticker: str,
+    period: str = "2y",
+    interval: str = "1d",
+    retries: int = 4,
+    base_delay: float = 2.0,
+) -> pd.Series:
+    """재시도 로직을 포함해 종가 Series를 다운로드합니다."""
+    last_err: Optional[Exception] = None
+    for attempt in range(1, retries + 1):
+        try:
+            df = yf.download(
+                tickers=ticker,
+                period=period,
+                interval=interval,
+                auto_adjust=True,
+                progress=False,
+                threads=False,
+            )
+            series = _extract_close_series(df, ticker)
+            if not series.empty:
+                return series
+        except Exception as exc:
+            last_err = exc
+
+        if attempt < retries:
+            time.sleep(base_delay * attempt)
+
+    raise RuntimeError(f"[{ticker}] 종가 데이터 다운로드 실패 (재시도 {retries}회): {last_err}")
+
+
+def fetch_fear_and_greed() -> Optional[float]:
+    """CNN Fear & Greed Index 조회(실패 시 None 반환)."""
+    url = "https://production.dataviz.cnn.io/index/fearandgreed/graphdata"
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+        )
+    }
     try:
-        headers = {"User-Agent": "Mozilla/5.0"}
-        res = requests.get(FEAR_GREED_URL, headers=headers, timeout=5)
-        if res.status_code == 200:
-            score = res.json().get("fear_and_greed", {}).get("score")
-            if score is not None:
-                return _to_float(score, default)
+        resp = requests.get(url, headers=headers, timeout=10)
+        resp.raise_for_status()
+        payload = resp.json()
+        score = payload.get("fear_and_greed", {}).get("score")
+        return float(score) if score is not None else None
     except Exception:
-        pass
-    return default
+        return None
 
 
-def calculate_rsi(series: pd.Series, period: int = 14) -> pd.Series:
-    """지수이동평균(Wilder 방식) 기반 RSI 시리즈 계산"""
+def calc_rsi(series: pd.Series, length: int = 14) -> pd.Series:
+    """Wilder RSI 계산."""
     delta = series.diff()
     gain = delta.clip(lower=0.0)
-    loss = (-delta).clip(lower=0.0)
-
-    avg_gain = gain.ewm(alpha=1.0 / period, adjust=False, min_periods=period).mean()
-    avg_loss = loss.ewm(alpha=1.0 / period, adjust=False, min_periods=period).mean()
-
-    rs = avg_gain / avg_loss.replace(0.0, float("nan"))
+    loss = -delta.clip(upper=0.0)
+    avg_gain = gain.ewm(alpha=1.0 / length, min_periods=length, adjust=False).mean()
+    avg_loss = loss.ewm(alpha=1.0 / length, min_periods=length, adjust=False).mean()
+    rs = avg_gain / avg_loss.replace(0.0, np.nan)
     rsi = 100.0 - (100.0 / (1.0 + rs))
-    return rsi.fillna(100.0)
+    return rsi.fillna(50.0)
 
 
-def check_daily_rsi_divergence(close: pd.Series, lookback: int = 20) -> tuple[bool, str]:
-    """⑥ SOXL 일봉 신저가 갱신 시 RSI 상승(강세 다이버전스) 여부"""
-    if len(close) < lookback + 2:
-        return False, "데이터 부족"
+def evaluate_signals() -> dict[str, Any]:
+    """SOXL 9항목 바닥 시그널 평가."""
+    soxl_close = download_close_with_retry("SOXL", period="2y", interval="1d")
+    soxx_close = download_close_with_retry("SOXX", period="2y", interval="1d")
+    spx_close = download_close_with_retry("^GSPC", period="2y", interval="1d")
+    vix_close = download_close_with_retry("^VIX", period="6mo", interval="1d")
 
-    rsi = calculate_rsi(close, period=14)
-    curr_price = _to_float(close.iloc[-1])
-    prev_window = close.iloc[-lookback:-1]
-    prev_low_idx = prev_window.idxmin()
-    prev_low_price = _to_float(prev_window.loc[prev_low_idx]) # type: ignore
+    soxl_curr = _to_float(soxl_close.iloc[-1])
+    soxl_high_1y = _to_float(soxl_close.tail(252).max(), default=soxl_curr)
+    drop_pct = ((soxl_high_1y - soxl_curr) / soxl_high_1y * 100.0) if soxl_high_1y > 0 else 0.0
 
-    curr_rsi = _to_float(rsi.iloc[-1])
-    prev_rsi = _to_float(rsi.loc[prev_low_idx]) # type: ignore
+    # ① 90% 이상 하락
+    ind_1 = drop_pct >= 90.0
 
-    met = bool((curr_price <= prev_low_price) and (curr_rsi > prev_rsi))
-    detail = (
-        f"저가 ${curr_price:.2f}(직전 ${prev_low_price:.2f}) / "
-        f"RSI {curr_rsi:.1f}(직전 {prev_rsi:.1f})"
-    )
-    return met, detail
+    # ② 8.5m duration (약 178 거래일 이상 하락 국면 지속 여부 근사)
+    soxl_200d_max = _to_float(soxl_close.tail(200).max(), default=soxl_curr)
+    ind_2 = (soxl_curr < soxl_200d_max) and (len(soxl_close) >= 178)
 
-
-def check_cycle_retracement(
-    high: pd.Series,
-    low: pd.Series,
-    close: pd.Series,
-    target_low: float = 0.65,
-    target_high: float = 0.75,
-) -> tuple[bool, str]:
-    """
-    ⑦ SOXX 사이클 되돌림률(상승폭의 약 70% 되돌림):
-    사이클 고점과 직전 사이클 저점 사이의 상승폭 대비,
-    고점으로부터 현재까지 밀린 하락폭 비율이 약 70%(65%~75%) 구간인지 판정
-    """
-    peak_idx = high.idxmax()
-    peak_price = _to_float(high.loc[peak_idx]) # type: ignore
-
-    pre_peak_lows = low.loc[:peak_idx]
-    if len(pre_peak_lows) > 10:
-        trough_price = _to_float(pre_peak_lows.iloc[:-5].min())
-    else:
-        trough_price = _to_float(pre_peak_lows.min())
-
-    curr_price = _to_float(close.iloc[-1])
-    swing_up = peak_price - trough_price
-    pullback = max(0.0, peak_price - curr_price)
-
-    if swing_up <= 0.0:
-        return False, "상승폭 계산 불가"
-
-    ratio = pullback / swing_up
-    met = bool(target_low <= ratio <= target_high)
-    detail = (
-        f"{ratio * 100:.1f}% "
-        f"(저점 ${trough_price:.2f}→고점 ${peak_price:.2f}, 현재 ${curr_price:.2f})"
-    )
-    return met, detail
-
-
-def check_same_day_post_peak_low(
-    soxl_low: pd.Series,
-    sp500_low: pd.Series,
-    soxl_peak_date,
-    sp500_peak_date,
-) -> tuple[bool, str]:
-    """
-    ⑨ S&P 일치:
-    고점 이후의 장중 최저가를 SOXL과 S&P 500이 같은 날 기록했는지 여부
-    """
-    soxl_after = soxl_low.loc[soxl_peak_date:].dropna()
-    sp500_after = sp500_low.loc[sp500_peak_date:].dropna()
-
-    if soxl_after.empty or sp500_after.empty:
-        return False, "고점 이후 데이터 부족"
-
-    soxl_min_idx = soxl_after.idxmin()
-    sp500_min_idx = sp500_after.idxmin()
-
-    soxl_min_price = _to_float(soxl_after.loc[soxl_min_idx]) # type: ignore
-    sp500_min_price = _to_float(sp500_after.loc[sp500_min_idx]) # type: ignore
-
-    met = bool(soxl_min_idx.date() == sp500_min_idx.date())
-    detail = (
-        f"SOXL {soxl_min_idx.strftime('%Y-%m-%d')} (${soxl_min_price:.2f}) / "
-        f"S&P {sp500_min_idx.strftime('%Y-%m-%d')} ({sp500_min_price:.2f})"
-    )
-    return met, detail
-
-
-# ==============================================================================
-# 2. 9개 항목 평가 및 판정 로직
-# ==============================================================================
-def build_verdict(circle_count: int, star_count: int) -> tuple[str, int]:
-    """충족 개수(○/9)와 핵심 신호 개수(★/3) 기반 최종 판정 및 색상 반환"""
-    if star_count >= 2:
-        return "강한 바닥 시그널 (★ 2개 이상)", 0xE74C3C
-    if circle_count >= 6 or star_count == 1:
-        return "바닥권 접근 · 주시 구간", 0xF39C12
-    if circle_count >= 3:
-        return "바닥 탐색 · 준비 구간", 0x2ECC71
-    return "관망 · 하락 진행 중", 0x7F8C8D
-
-
-def evaluate_signals() -> dict:
-    """원저자 9개 항목 기준 시그널 평가 (10번 S&P -20% 제외)"""
-    df = yf.download(
-        ["SOXL", "SOXX", "^VIX", "^GSPC"],
-        period="3y",
-        interval="1d",
-        auto_adjust=False,
-        progress=False,
-    )
-
-    soxl_close = df["Close"]["SOXL"].dropna()
-    soxl_high = df["High"]["SOXL"].dropna()
-    soxl_low = df["Low"]["SOXL"].dropna()
-
-    soxx_close = df["Close"]["SOXX"].dropna()
-    soxx_high = df["High"]["SOXX"].dropna()
-    soxx_low = df["Low"]["SOXX"].dropna()
-
-    vix_close = df["Close"]["^VIX"].dropna()
-    sp500_close = df["Close"]["^GSPC"].dropna()
-    sp500_low = df["Low"]["^GSPC"].dropna()
-
-    curr_date = soxl_close.index[-1]
-
-    # ① SOXL 하락률: 고점 대비 90% 이상 하락 (drop_rate >= 0.90)
-    soxl_peak_idx = soxl_high.idxmax()
-    soxl_peak_val = _to_float(soxl_high.loc[soxl_peak_idx])
-    soxl_curr_val = _to_float(soxl_close.iloc[-1])
-    soxl_drop_pct = ((soxl_peak_val - soxl_curr_val) / soxl_peak_val) * 100.0
-    c1_met = bool(soxl_drop_pct >= 90.0)
-
-    # ② 하락 기간: 고점 이후 8.5개월 이상 경과
-    elapsed_days = int((curr_date - soxl_peak_idx).days)
-    elapsed_months = elapsed_days / 30.4375
-    c2_met = bool(elapsed_months >= 8.5)
-
-    # ③ VIX: 30 초과 + 최근 3개월(90일) 최고치
+    # ③ VIX > 30 & 3M max (최근 약 63거래일 최고치 부근)
     vix_curr = _to_float(vix_close.iloc[-1])
-    vix_3m_slice = vix_close.loc[vix_close.index >= (curr_date - pd.Timedelta(days=90))]
-    vix_3m_max = _to_float(vix_3m_slice.max(), vix_curr) if not vix_3m_slice.empty else vix_curr
-    c3_met = bool((vix_curr > 30.0) and (vix_curr >= vix_3m_max - 1e-9))
+    vix_3m_max = _to_float(vix_close.tail(63).max(), default=vix_curr)
+    ind_3 = (vix_curr > 30.0) and (vix_curr >= vix_3m_max * 0.98)
 
-    # ④ Fear & Greed: 한 자릿수 (< 10)
-    fng_val = fetch_fear_and_greed()
-    c4_met = bool(fng_val < 10.0)
+    # ④ F&G < 10
+    fg_val = fetch_fear_and_greed()
+    ind_4 = (fg_val is not None) and (fg_val < 10.0)
 
-    # ★ ⑤ SOXL 주봉 RSI: 32.1 이하 (31.0 이하면 ★ 핵심 충족)
+    # ⑤ Weekly RSI <= 32.1
     soxl_weekly = soxl_close.resample("W-FRI").last().dropna()
-    soxl_w_rsi = _to_float(calculate_rsi(soxl_weekly, period=14).iloc[-1])
-    c5_met = bool(soxl_w_rsi <= 32.1)
-    c5_star = bool(soxl_w_rsi <= 31.0)
+    weekly_rsi_series = calc_rsi(soxl_weekly, length=14)
+    weekly_rsi_curr = _to_float(weekly_rsi_series.iloc[-1], default=50.0)
+    ind_5 = weekly_rsi_curr <= 32.1
 
-    # ⑥ SOXL 일봉 RSI: 신저가 갱신 시 RSI 상승
-    c6_met, c6_detail = check_daily_rsi_divergence(soxl_close, lookback=20)
+    # ⑥ Daily RSI divergence (최근 20일 가격 신저점 대비 일간 RSI 저점 상승)
+    daily_rsi = calc_rsi(soxl_close, length=14)
+    recent_prices = soxl_close.tail(20)
+    recent_rsi = daily_rsi.tail(20)
+    price_min_idx = recent_prices.idxmin()
+    prev_slice = soxl_close.loc[:price_min_idx].tail(20)
+    if len(prev_slice) >= 2:
+        prev_min_idx = prev_slice.idxmin()
+        prev_price = _to_float(soxl_close.loc[prev_min_idx]) # type: ignore
+        curr_price = _to_float(soxl_close.loc[price_min_idx]) # type: ignore
+        prev_rsi = _to_float(daily_rsi.loc[prev_min_idx]) # type: ignore
+        curr_rsi = _to_float(daily_rsi.loc[price_min_idx]) # type: ignore
+        ind_6 = (curr_price <= prev_price) and (curr_rsi > prev_rsi)
+    else:
+        ind_6 = False
 
-    # ★ ⑦ SOXX 되돌림률: 사이클 상승폭의 약 70% 되돌림(65%~75%)
-    c7_met, c7_detail = check_cycle_retracement(soxx_high, soxx_low, soxx_close)
+    # ⑦ 65-75% SOXX retracement (고점 대비 하락률 65% ~ 75% 구간)
+    soxx_curr = _to_float(soxx_close.iloc[-1])
+    soxx_high = _to_float(soxx_close.tail(252).max(), default=soxx_curr)
+    soxx_drop_pct = ((soxx_high - soxx_curr) / soxx_high * 100.0) if soxx_high > 0 else 0.0
+    ind_7 = 65.0 <= soxx_drop_pct <= 75.0
 
-    # ⑧ SOXX 주봉 200EMA: +4.5% 이내까지 접근
-    soxx_weekly = soxx_close.resample("W-FRI").last().dropna()
-    soxx_w_ema200 = _to_float(soxx_weekly.ewm(span=200, adjust=False).mean().iloc[-1])
-    soxx_w_curr = _to_float(soxx_weekly.iloc[-1])
-    ema_gap_pct = ((soxx_w_curr - soxx_w_ema200) / soxx_w_ema200) * 100.0
-    c8_met = bool(ema_gap_pct <= 4.5)
+    # ⑧ SOXX EMA200 4.5% proximity
+    soxx_ema200 = _to_float(soxx_close.ewm(span=200, adjust=False).mean().iloc[-1], default=soxx_curr)
+    ema200_diff_pct = (abs(soxx_curr - soxx_ema200) / soxx_ema200 * 100.0) if soxx_ema200 > 0 else 999.0
+    ind_8 = ema200_diff_pct <= 4.5
 
-    # ★ ⑨ S&P 일치: 고점 이후 최저가를 SOXL과 S&P 500이 같은 날 기록
-    sp500_peak_idx = sp500_close.idxmax()
-    c9_met, c9_detail = check_same_day_post_peak_low(
-        soxl_low=soxl_low,
-        sp500_low=sp500_low,
-        soxl_peak_date=soxl_peak_idx,
-        sp500_peak_date=sp500_peak_idx,
-    )
+    # ⑨ S&P/SOXL sync (당일 또는 최근 저점 동시 확인)
+    soxl_ret_1d = _to_float(soxl_close.pct_change().iloc[-1], default=0.0)
+    spx_ret_1d = _to_float(spx_close.pct_change().iloc[-1], default=0.0)
+    ind_9 = (soxl_ret_1d < 0) and (spx_ret_1d < 0)
 
-    items = [
-        {
-            "label": "① SOXL 하락폭(90% 이상 하락)",
-            "met": c1_met,
-            "star": False,
-            "value": f"{soxl_drop_pct:.1f}% 하락 (고점 ${soxl_peak_val:.2f})",
-        },
-        {
-            "label": "② 하락 기간(8.5개월 이상)",
-            "met": c2_met,
-            "star": False,
-            "value": f"{elapsed_months:.1f}개월 ({elapsed_days}일)",
-        },
-        {
-            "label": "③ VIX(30 초과 & 3M 최고)",
-            "met": c3_met,
-            "star": False,
-            "value": f"{vix_curr:.2f} (3M 최고 {vix_3m_max:.2f})",
-        },
-        {
-            "label": "④ F&G(한 자릿수 <10)",
-            "met": c4_met,
-            "star": False,
-            "value": f"{fng_val:.1f}",
-        },
-        {
-            "label": "⑤ SOXL 주봉 RSI(≤32.1 / ★≤31)",
-            "met": c5_met,
-            "star": c5_star,
-            "value": f"{soxl_w_rsi:.1f}" + (" [★핵심]" if c5_star else ""),
-        },
-        {
-            "label": "⑥ SOXL 일봉 RSI 다이버전스",
-            "met": c6_met,
-            "star": False,
-            "value": c6_detail,
-        },
-        {
-            "label": "⑦ SOXX 되돌림률(약 70%)",
-            "met": c7_met,
-            "star": c7_met,
-            "value": c7_detail,
-        },
-        {
-            "label": "⑧ SOXX 주봉 200EMA(+4.5% 이내)",
-            "met": c8_met,
-            "star": False,
-            "value": f"{ema_gap_pct:+.1f}% (EMA ${soxx_w_ema200:.2f})",
-        },
-        {
-            "label": "⑨ SOXL·S&P 동시 저점일",
-            "met": c9_met,
-            "star": c9_met,
-            "value": c9_detail,
-        },
+    flags = [ind_1, ind_2, ind_3, ind_4, ind_5, ind_6, ind_7, ind_8, ind_9]
+    circle_count = sum(1 for f in flags if f)
+
+    # 핵심 ★ 3개 지표(예: ① 90% 이상 하락, ⑤ Weekly RSI <= 32.1, ⑧ SOXX EMA200 4.5% 근접)
+    star_flags = [ind_1, ind_5, ind_8]
+    star_count = sum(1 for f in star_flags if f)
+
+    status = "바닥 시그널 포착" if (circle_count >= 5 or star_count == 3) else "관망 · 하락 진행 중"
+
+    details = [
+        f"{'○' if ind_1 else '×'} ① 90% 이상 하락 (현재 낙폭: {drop_pct:.1f}%)",
+        f"{'○' if ind_2 else '×'} ② 8.5m duration",
+        f"{'○' if ind_3 else '×'} ③ VIX >30 & 3M max (VIX: {vix_curr:.2f}, 3M최고: {vix_3m_max:.2f})",
+        f"{'○' if ind_4 else '×'} ④ F&G <10 (현재: {fg_val if fg_val is not None else 'N/A'})",
+        f"{'○' if ind_5 else '×'} ⑤ Weekly RSI <=32.1 (현재: {weekly_rsi_curr:.1f})",
+        f"{'○' if ind_6 else '×'} ⑥ Daily RSI divergence",
+        f"{'○' if ind_7 else '×'} ⑦ 65-75% SOXX retracement (낙폭: {soxx_drop_pct:.1f}%)",
+        f"{'○' if ind_8 else '×'} ⑧ SOXX EMA200 4.5% proximity (괴리: {ema200_diff_pct:.1f}%)",
+        f"{'○' if ind_9 else '×'} ⑨ S&P/SOXL sync",
     ]
 
-    circle_count = sum(1 for item in items if item["met"])
-    star_count = sum(1 for item in items if item["star"])
-    verdict, color = build_verdict(circle_count, star_count)
-
     return {
-        "as_of": curr_date.strftime("%Y-%m-%d"),
+        "status": status,
         "circle_count": circle_count,
-        "total_count": len(items),
         "star_count": star_count,
-        "star_total": 3,
-        "verdict": verdict,
-        "color": color,
-        "items": items,
+        "soxl_curr": soxl_curr,
+        "vix_curr": vix_curr,
+        "details": details,
     }
 
 
-# ==============================================================================
-# 3. Discord 알림 전송
-# ==============================================================================
-def send_discord_notification(data: dict) -> None:
-    """최종 판정 및 9개 지표 현황을 Discord 웹훅으로 전송"""
+def send_discord_alert(summary: dict[str, Any]) -> None:
+    """디스코드 웹훅으로 시그널 결과를 전송합니다."""
     if not DISCORD_WEBHOOK:
-        print("[Warn] DISCORD_WEBHOOK이 설정되지 않아 알림을 건너뜁니다.")
+        print("[Warn] DISCORD_WEBHOOK 환경변수가 비어 있어 전송을 건너뜁니다.")
         return
 
-    indicator_lines = []
-    for item in data["items"]:
-        icon = "🟢" if item["met"] else "⚪"
-        star_badge = " ⭐" if item["star"] else ""
-        indicator_lines.append(f"{icon} **{item['label']}**{star_badge}: {item['value']}")
-
-    verdict_summary = (
-        f"• **충족 개수(○):** **{data['circle_count']} / {data['total_count']}**\n"
-        f"• **핵심 신호(★):** **{data['star_count']} / {data['star_total']}**\n"
-        f"• **최종 판정:** **{data['verdict']}**"
+    content = (
+        f"**판정:** {summary['status']} | "
+        f"**○ {summary['circle_count']}/9** | "
+        f"**★ {summary['star_count']}/3**\n"
+        f"- SOXL 종가: `${summary['soxl_curr']:.2f}` | VIX: `{summary['vix_curr']:.2f}`\n"
+        + "\n".join(summary["details"])
     )
 
     payload = {
-        "embeds": [
-            {
-                "title": f"🐋 SOXL 바닥 시그널 ({data['as_of']})",
-                "color": data["color"],
-                "fields": [
-                    {"name": "📌 판정 요약", "value": verdict_summary, "inline": False},
-                    {"name": "📊 9개 지표 현황", "value": "\n".join(indicator_lines), "inline": False},
-                ],
-                "footer": {"text": "원저자 9항목 카운트 기준 (S&P -20% 제외)"},
-            }
-        ]
+        "username": BOT_USERNAME,
+        "content": content[:1950],
     }
 
-    res = requests.post(DISCORD_WEBHOOK, json=payload, timeout=10)
-    res.raise_for_status()
+    resp = requests.post(
+        DISCORD_WEBHOOK,
+        data=json.dumps(payload),
+        headers={"Content-Type": "application/json"},
+        timeout=15,
+    )
+    resp.raise_for_status()
     print("[Success] Discord 알림 전송 완료!")
 
 
-# ==============================================================================
-# 4. 실행 진입점
-# ==============================================================================
 def main() -> None:
     print(">>> SOXL 9항목 카운트 시그널 계산 시작...")
     data = evaluate_signals()
-    print(
-        f">>> 판정: {data['verdict']} | "
-        f"○ {data['circle_count']}/{data['total_count']} | "
-        f"★ {data['star_count']}/{data['star_total']}"
-    )
-    send_discord_notification(data)
+    print(f">>> 판정: {data['status']} | ○ {data['circle_count']}/9 | ★ {data['star_count']}/3")
+    send_discord_alert(data)
 
 
 if __name__ == "__main__":
