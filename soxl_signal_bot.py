@@ -63,7 +63,7 @@ def _extract_close_series(df: pd.DataFrame, ticker: str) -> pd.Series:
             if ticker in close_obj.columns:
                 s = close_obj[ticker]
             else:
-                s = close_obj.iloc[:, 0]
+                s = close_obj.iloc[:, 0] # type: ignore
         else:
             s = close_obj
     else:
@@ -180,10 +180,10 @@ def evaluate_signals() -> dict[str, Any]:
     prev_slice = soxl_close.loc[:price_min_idx].tail(20)
     if len(prev_slice) >= 2:
         prev_min_idx = prev_slice.idxmin()
-        prev_price = _to_float(soxl_close.loc[prev_min_idx])
-        curr_price = _to_float(soxl_close.loc[price_min_idx])
-        prev_rsi = _to_float(daily_rsi.loc[prev_min_idx])
-        curr_rsi = _to_float(daily_rsi.loc[price_min_idx])
+        prev_price = _to_float(soxl_close.loc[prev_min_idx]) # type: ignore
+        curr_price = _to_float(soxl_close.loc[price_min_idx]) # type: ignore
+        prev_rsi = _to_float(daily_rsi.loc[prev_min_idx]) # type: ignore
+        curr_rsi = _to_float(daily_rsi.loc[price_min_idx]) # type: ignore
         ind_6 = (curr_price <= prev_price) and (curr_rsi > prev_rsi)
     else:
         ind_6 = False
