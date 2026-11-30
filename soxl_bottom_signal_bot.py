@@ -33,7 +33,7 @@ HTTP_HEADERS = {
 
 @dataclass(frozen=True)
 class SignalConfig:
-    """SOXL 10항목 바닥 시그널 임계값 설정."""
+    """SOXL 10-Indicator Bottom Signal Configuration."""
 
     soxl_drop_min_pct: float = 90.0
     soxl_duration_min_days: int = 178
@@ -54,7 +54,7 @@ CFG = SignalConfig()
 
 
 def _to_float(val: Any, default: float = 0.0) -> float:
-    """Series, 배열, 스칼라 값을 안전하게 float으로 변환합니다."""
+    """Safely converts Series, array, or scalar to float."""
     if val is None:
         return default
     if isinstance(val, (pd.Series, pd.Index)):
@@ -78,7 +78,7 @@ def _to_float(val: Any, default: float = 0.0) -> float:
 
 
 def _extract_close_series(df: pd.DataFrame, ticker: str) -> pd.Series:
-    """단일/멀티인덱스 DataFrame에서 종가 Series를 안전하게 추출합니다."""
+    """Safely extracts close price series from single/multi-index DataFrames."""
     if df is None or df.empty:
         return pd.Series(dtype="float64")
 
@@ -110,7 +110,7 @@ def download_close_with_retry(
     retries: int = 4,
     base_delay: float = 2.0,
 ) -> pd.Series:
-    """재시도 로직을 포함해 종가 Series를 다운로드합니다."""
+    """Downloads close price series with retry logic."""
     last_err: Optional[Exception] = None
     for attempt in range(1, retries + 1):
         try:
@@ -131,11 +131,11 @@ def download_close_with_retry(
         if attempt < retries:
             time.sleep(base_delay * attempt)
 
-    raise RuntimeError(f"[{ticker}] 종가 데이터 다운로드 실패 (재시도 {retries}회): {last_err}")
+    raise RuntimeError(f"[{ticker}] Failed to download close price after {retries} retries: {last_err}")
 
 
 def fetch_fear_and_greed() -> Optional[float]:
-    """CNN Fear & Greed Index 조회(실패 시 None 반환, 소수점 1자리 반올림)."""
+    """Fetches CNN Fear & Greed Index score."""
     try:
         resp = requests.get(FG_URL, headers=HTTP_HEADERS, timeout=10)
         resp.raise_for_status()
@@ -149,7 +149,7 @@ def fetch_fear_and_greed() -> Optional[float]:
 
 
 def calc_rsi(series: pd.Series, length: int = 14) -> pd.Series:
-    """Wilder RSI 계산."""
+    """Calculates Wilder's RSI."""
     delta = series.diff()
     gain = delta.clip(lower=0.0)
     loss = -delta.clip(upper=0.0)
@@ -160,7 +160,7 @@ def calc_rsi(series: pd.Series, length: int = 14) -> pd.Series:
 
 
 def check_daily_rsi_bullish_divergence(close: pd.Series, rsi: pd.Series, lookback: int = 20) -> bool:
-    """최근 가격 신저점 대비 일간 RSI 저점 상승(Bullish Divergence) 여부를 확인합니다."""
+    """Checks for Bullish RSI Divergence against recent price lows."""
     recent_prices = close.tail(lookback)
     if len(recent_prices) < 2:
         return False
@@ -178,7 +178,7 @@ def check_daily_rsi_bullish_divergence(close: pd.Series, rsi: pd.Series, lookbac
 
 
 def evaluate_market_data() -> dict[str, pd.Series]:
-    """필요한 시장 종가 시리즈를 수집합니다."""
+    """Fetches required market data series."""
     return {
         "soxl": download_close_with_retry("SOXL", period="2y", interval="1d"),
         "soxx": download_close_with_retry("SOXX", period="2y", interval="1d"),
@@ -188,7 +188,7 @@ def evaluate_market_data() -> dict[str, pd.Series]:
 
 
 def evaluate_signals() -> dict[str, Any]:
-    """SOXL 10항목 바닥 시그널 평가."""
+    """Evaluates 10-indicator SOXL bottom signals."""
     market = evaluate_market_data()
     soxl = market["soxl"]
     soxx = market["soxx"]
@@ -199,19 +199,19 @@ def evaluate_signals() -> dict[str, Any]:
     soxl_high_1y = _to_float(soxl.tail(252).max(), default=soxl_curr)
     soxl_drop_pct = ((soxl_high_1y - soxl_curr) / soxl_high_1y * 100.0) if soxl_high_1y > 0 else 0.0
 
-    # ① 90% 이상 하락
+    # ① SOXL >= 90% Drop from 1Y High
     ind_1 = soxl_drop_pct >= CFG.soxl_drop_min_pct
 
-    # ② 8.5m duration
+    # ② 8.5-month Duration
     soxl_200d_max = _to_float(soxl.tail(200).max(), default=soxl_curr)
     ind_2 = (soxl_curr < soxl_200d_max) and (len(soxl) >= CFG.soxl_duration_min_days)
 
-    # ③ VIX > 30 & 3M max
+    # ③ VIX > 30 & Near 3M High
     vix_curr = _to_float(vix.iloc[-1])
     vix_3m_max = _to_float(vix.tail(63).max(), default=vix_curr)
     ind_3 = (vix_curr > CFG.vix_min) and (vix_curr >= vix_3m_max * CFG.vix_3m_ratio)
 
-    # ④ F&G < 10
+    # ④ Fear & Greed < 10
     fg_val = fetch_fear_and_greed()
     ind_4 = (fg_val is not None) and (fg_val < CFG.fg_max)
 
@@ -220,27 +220,27 @@ def evaluate_signals() -> dict[str, Any]:
     weekly_rsi_curr = _to_float(calc_rsi(soxl_weekly, length=14).iloc[-1], default=50.0)
     ind_5 = weekly_rsi_curr <= CFG.weekly_rsi_max
 
-    # ⑥ Daily RSI divergence
+    # ⑥ Daily RSI Divergence
     daily_rsi = calc_rsi(soxl, length=14)
     ind_6 = check_daily_rsi_bullish_divergence(soxl, daily_rsi, lookback=20)
 
-    # ⑦ 65-75% SOXX retracement
+    # ⑦ SOXX 65-75% Retracement
     soxx_curr = _to_float(soxx.iloc[-1])
     soxx_high = _to_float(soxx.tail(252).max(), default=soxx_curr)
     soxx_drop_pct = ((soxx_high - soxx_curr) / soxx_high * 100.0) if soxx_high > 0 else 0.0
     ind_7 = CFG.soxx_retrace_min_pct <= soxx_drop_pct <= CFG.soxx_retrace_max_pct
 
-    # ⑧ SOXX EMA200 4.5% proximity
+    # ⑧ SOXX EMA200 Proximity (<= 4.5%)
     soxx_ema200 = _to_float(soxx.ewm(span=200, adjust=False).mean().iloc[-1], default=soxx_curr)
     ema200_diff_pct = (abs(soxx_curr - soxx_ema200) / soxx_ema200 * 100.0) if soxx_ema200 > 0 else 999.0
     ind_8 = ema200_diff_pct <= CFG.soxx_ema200_max_diff_pct
 
-    # ⑨ S&P/SOXL sync (당일 동반 하락 확인)
+    # ⑨ S&P 500 / SOXL Sync (1-Day Drop)
     soxl_ret_1d = _to_float(soxl.pct_change().iloc[-1], default=0.0)
     spx_ret_1d = _to_float(spx.pct_change().iloc[-1], default=0.0)
     ind_9 = (soxl_ret_1d < 0) and (spx_ret_1d < 0)
 
-    # ⑩ S&P500 동반 바닥·조정 확인 (S&P 500 고점 대비 낙폭 + SOXL/S&P 500 최근 저점 일자 근접)
+    # ⑩ S&P 500 Co-Bottom (SPX Drawdown & Synchronized Bottom Window)
     spx_curr = _to_float(spx.iloc[-1])
     spx_high_1y = _to_float(spx.tail(252).max(), default=spx_curr)
     spx_drop_pct = ((spx_high_1y - spx_curr) / spx_high_1y * 100.0) if spx_high_1y > 0 else 0.0
@@ -256,28 +256,28 @@ def evaluate_signals() -> dict[str, Any]:
     flags = [ind_1, ind_2, ind_3, ind_4, ind_5, ind_6, ind_7, ind_8, ind_9, ind_10]
     circle_count = sum(1 for f in flags if f)
 
-    # 핵심 ★ 3개 지표(① 90% 이상 하락, ⑤ Weekly RSI <= 32.1, ⑩ S&P500 동반 바닥·조정)
+    # Core ★ Indicators: ① SOXL Drop >= 90%, ⑤ Weekly RSI <= 32.1, ⑩ S&P 500 Co-Bottom
     star_flags = [ind_1, ind_5, ind_10]
     star_count = sum(1 for f in star_flags if f)
 
     status = (
-        "바닥 시그널 포착"
+        "Bottom Signal Detected"
         if (circle_count >= CFG.circle_trigger_count or star_count == 3)
-        else "관망 · 하락 진행 중"
+        else "Wait & Watch (Downtrend)"
     )
     fg_text = f"{fg_val:.1f}" if fg_val is not None else "N/A"
 
     details = [
-        f"{'○' if ind_1 else '×'} ① 90% 이상 하락 (현재 낙폭: {soxl_drop_pct:.1f}%)",
-        f"{'○' if ind_2 else '×'} ② 8.5m duration",
-        f"{'○' if ind_3 else '×'} ③ VIX >30 & 3M max (VIX: {vix_curr:.2f}, 3M최고: {vix_3m_max:.2f})",
-        f"{'○' if ind_4 else '×'} ④ F&G <10 (현재: {fg_text})",
-        f"{'○' if ind_5 else '×'} ⑤ Weekly RSI <=32.1 (현재: {weekly_rsi_curr:.1f})",
-        f"{'○' if ind_6 else '×'} ⑥ Daily RSI divergence",
-        f"{'○' if ind_7 else '×'} ⑦ 65-75% SOXX retracement (낙폭: {soxx_drop_pct:.1f}%)",
-        f"{'○' if ind_8 else '×'} ⑧ SOXX EMA200 4.5% proximity (괴리: {ema200_diff_pct:.1f}%)",
-        f"{'○' if ind_9 else '×'} ⑨ S&P/SOXL sync",
-        f"{'○' if ind_10 else '×'} ⑩ S&P500 동반 바닥 (S&P낙폭: {spx_drop_pct:.1f}%, 저점차: {low_day_gap}일)",
+        f"{'○' if ind_1 else '×'} ① SOXL Drop >= 90% (Current Drop: {soxl_drop_pct:.1f}%)",
+        f"{'○' if ind_2 else '×'} ② 8.5m Duration",
+        f"{'○' if ind_3 else '×'} ③ VIX > 30 & 3M Max (VIX: {vix_curr:.2f}, 3M Max: {vix_3m_max:.2f})",
+        f"{'○' if ind_4 else '×'} ④ Fear & Greed < 10 (Current: {fg_text})",
+        f"{'○' if ind_5 else '×'} ⑤ Weekly RSI <= 32.1 (Current: {weekly_rsi_curr:.1f})",
+        f"{'○' if ind_6 else '×'} ⑥ Daily RSI Divergence",
+        f"{'○' if ind_7 else '×'} ⑦ SOXX 65-75% Retracement (Current Drop: {soxx_drop_pct:.1f}%)",
+        f"{'○' if ind_8 else '×'} ⑧ SOXX EMA200 Proximity <= 4.5% (Gap: {ema200_diff_pct:.1f}%)",
+        f"{'○' if ind_9 else '×'} ⑨ S&P / SOXL Sync",
+        f"{'○' if ind_10 else '×'} ⑩ S&P 500 Co-Bottom (SPX Drop: {spx_drop_pct:.1f}%, Low Gap: {low_day_gap} days)",
     ]
 
     return {
@@ -292,21 +292,21 @@ def evaluate_signals() -> dict[str, Any]:
 
 
 def format_discord_message(summary: dict[str, Any]) -> str:
-    """디스코드 알림 본문을 포맷합니다."""
+    """Formats the Discord notification content in English."""
     header = (
-        f"**판정:** {summary['status']} | "
+        f"**Status:** {summary['status']} | "
         f"**○ {summary['circle_count']}/{summary['total_count']}** | "
         f"**★ {summary['star_count']}/3**\n"
-        f"- SOXL 종가: `${summary['soxl_curr']:.2f}` | VIX: `{summary['vix_curr']:.2f}`\n"
+        f"• SOXL Close: `${summary['soxl_curr']:.2f}` | VIX: `{summary['vix_curr']:.2f}`\n"
     )
     body = "\n".join(summary["details"])
     return (header + body)[:1950]
 
 
 def send_discord_alert(summary: dict[str, Any]) -> None:
-    """디스코드 웹훅으로 시그널 결과를 전송합니다."""
+    """Sends the signal evaluation result to Discord webhook."""
     if not DISCORD_WEBHOOK:
-        print("[Warn] DISCORD_WEBHOOK 환경변수가 비어 있어 전송을 건너뜁니다.")
+        print("[Warn] DISCORD_WEBHOOK environment variable is empty. Skipping notification.")
         return
 
     payload = {
@@ -320,14 +320,14 @@ def send_discord_alert(summary: dict[str, Any]) -> None:
         timeout=15,
     )
     resp.raise_for_status()
-    print("[Success] Discord 알림 전송 완료!")
+    print("[Success] Discord alert sent successfully!")
 
 
 def main() -> None:
-    print(">>> SOXL 10항목 카운트 시그널 계산 시작...")
+    print(">>> Starting SOXL 10-indicator bottom signal evaluation...")
     data = evaluate_signals()
     print(
-        f">>> 판정: {data['status']} | "
+        f">>> Status: {data['status']} | "
         f"○ {data['circle_count']}/{data['total_count']} | ★ {data['star_count']}/3"
     )
     send_discord_alert(data)
