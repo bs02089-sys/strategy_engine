@@ -22,4 +22,4 @@ jobs:
       - name: Run SOXL Rebalancer
         env:
           DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
-        run: python soxl_rebalancer.py
+        run: python soxl_weekly_rebalancer.py
