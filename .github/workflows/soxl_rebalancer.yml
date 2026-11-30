@@ -22,7 +22,7 @@ jobs:
       - name: Run SOXL Rebalancer
         env:
           DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
-          AUTO_UPDATE_WEIGHT: "${{ secrets.AUTO_UPDATE_WEIGHT }}"   # true 또는 false
+          AUTO_UPDATE_WEIGHT: "${{ secrets.AUTO_UPDATE_WEIGHT || 'false' }}"   # true 또는 false
         run: python soxl_rebalancer.py
       - name: Commit state.json
         run: |
