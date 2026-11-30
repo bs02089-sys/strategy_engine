@@ -1,4 +1,4 @@
-name: SOXL Signal Bot
+name: SOXL Bottom Signal Bot
 
 on:
   schedule:
@@ -25,4 +25,4 @@ jobs:
       - name: Run signal script
         env:
           DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
-        run: python soxl_signal_bot.py
+        run: python soxl_bottom_signal_bot.py
