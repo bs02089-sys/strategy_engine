@@ -1,0 +1,32 @@
+name: SOXL Weekly Rebalancer
+
+on:
+  schedule:
+    # 매주 금요일 오전 9시 (한국 시간) = 00:00 UTC
+    - cron: '0 0 * * 5'
+  workflow_dispatch:   # 수동 실행용
+
+jobs:
+  run-rebalancer:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+
+      - name: Install dependencies
+        run: pip install yfinance pandas numpy requests
+
+      - name: Run SOXL Rebalancer
+        env:
+          DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
+          AUTO_UPDATE_WEIGHT: "${{ secrets.AUTO_UPDATE_WEIGHT }}"   # true 또는 false
+        run: python soxl_rebalancer.py
+      - name: Commit state.json
+        run: |
+          git config --local user.email "github-actions[bot]@users.noreply.github.com"
+          git config --local user.name "github-actions[bot]"
+          git add state.json
+          git diff --quiet && git diff --staged --quiet || (git commit -m "Update state.json" && git push)
