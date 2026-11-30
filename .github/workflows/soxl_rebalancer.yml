@@ -22,11 +22,4 @@ jobs:
       - name: Run SOXL Rebalancer
         env:
           DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
-          AUTO_UPDATE_WEIGHT: "${{ secrets.AUTO_UPDATE_WEIGHT || 'false' }}"   # true 또는 false
         run: python soxl_rebalancer.py
-      - name: Commit state.json
-        run: |
-          git config --local user.email "github-actions[bot]@users.noreply.github.com"
-          git config --local user.name "github-actions[bot]"
-          git add state.json
-          git diff --quiet && git diff --staged --quiet || (git commit -m "Update state.json" && git push)
