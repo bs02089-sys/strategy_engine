@@ -77,7 +77,8 @@ def load_closes(ticker: str, as_of: str | None = None) -> pd.Series:
 
 def compute_rolling_vol(close: pd.Series, window: int) -> dict:
     """롤링 일간 σ와, 다음 거래일에 윈도우가 어떻게 움직일지를 계산한다."""
-    log_ret = np.log(close / close.shift(1)).dropna()
+    log_close = pd.Series(np.log(close.to_numpy()), index=close.index)
+    log_ret = log_close.diff().dropna()
     if len(log_ret) < window + 1:
         raise ValueError(f"데이터 부족: 수익률 {len(log_ret)}개 (필요 {window + 1}개)")
 
@@ -91,7 +92,7 @@ def compute_rolling_vol(close: pd.Series, window: int) -> dict:
     leaving_date = win.index[0]             # 다음 거래일에 윈도우에서 빠질 수익률의 날짜
     leaving_ret = float(win.iloc[0])
     # 내일 수익률이 0%라고 가정했을 때의 σ (롤링 효과를 가늠하기 위한 참고값)
-    flat_next = np.append(win.values[1:], 0.0)
+    flat_next = np.append(win.to_numpy()[1:], 0.0)
     sigma_next_flat = float(np.std(flat_next, ddof=1))
 
     return {
