@@ -48,9 +48,9 @@ SIG = f"{MULT:g}σ"                   # 매수 라벨
 SELL_SIG = f"{SELL_MULT:g}σ"         # 매도 라벨
 
 # 디스코드 웹훅 (필수)
-DISCORD_WEBHOOK_URL = (os.getenv("DISCORD_WEBHOOK_URL") or "").strip()
-if not DISCORD_WEBHOOK_URL:
-    raise ValueError("환경변수 DISCORD_WEBHOOK_URL이 설정되지 않았습니다.")
+DISCORD_WEBHOOK = (os.getenv("DISCORD_WEBHOOK") or "").strip()
+if not DISCORD_WEBHOOK:
+    raise ValueError("환경변수 DISCORD_WEBHOOK이 설정되지 않았습니다.")
 
 RESEND_NOTE = "\n🔁 전송 재시도 (이전 전송 실패분 — 중복 수신 시 주문 중복 주의)"
 RATE_LIMIT_MAX_WAIT = 30.0
@@ -69,7 +69,7 @@ def send_discord_message(content: str) -> bool:
     """디스코드 웹훅으로 메시지 전송. 성공 여부를 반환한다."""
     for attempt in range(2):
         try:
-            response = requests.post(DISCORD_WEBHOOK_URL, json={"content": content}, timeout=10)
+            response = requests.post(DISCORD_WEBHOOK, json={"content": content}, timeout=10)
         except Exception as e:
             print(f"❌ 디스코드 전송 중 오류: {type(e).__name__}")
             return False
