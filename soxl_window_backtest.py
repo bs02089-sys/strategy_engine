@@ -1,5 +1,5 @@
 """
-SOXL 롤링 σ 윈도우(10/20/60일)별 지정가 체결 빈도 안정성 백테스트 + 코어 포지션 수익률 시뮬레이션
+SOXL 롤링 σ 윈도우별 지정가 체결 빈도 안정성 백테스트 + 코어 포지션 수익률 시뮬레이션
 
 [1] 체결 빈도 백테스트
 - 매 거래일 종가 C_t 에서 지정가를 건다고 가정하고, 다음 HORIZON 거래일 동안
@@ -9,13 +9,18 @@ SOXL 롤링 σ 윈도우(10/20/60일)별 지정가 체결 빈도 안정성 백�
 - 목표 체결 빈도가 p 이면, 필요한 배수 k 는 z 분포의 (1-p) 분위수이다.
 - 윈도우별로 그 k 를 썼을 때 체결률이 시기·변동성 구간에 따라 얼마나 일정한지 비교한다.
 
-[2] 코어 포지션 시뮬레이션 (게시자 설명을 단순화한 해석)
-- 시작: 자본의 STOCK_FRACTION 을 SOXL 에 투입, 나머지는 현금. 그 금액이 '목표 금액'(고정).
+[2] 코어 포지션 시뮬레이션 (SIM_WINDOW 윈도우 기준, 게시자 설명을 단순화한 해석)
+- 시작: 자본의 STOCK_FRACTION 을 SOXL 에 투입, 나머지는 현금. 그 금액이 '목표 금액'.
 - 매일 종가에 σ 기반 지정가를 갱신하고, 다음 거래일 시가/고가/저가로 체결을 판정한다.
-- 매도: 체결되면 보유 평가액 중 목표 금액을 초과한 부분을 판다. (목표 이하면 매도 없음)
-- 매수: 체결되면 목표 금액 대비 부족분의 BUY_FRAC 만큼 현금으로 산다. (현금 한도 내)
-- 같은 날 매도·매수가 모두 닿으면 시가에 가까운 체결가부터 처리한다.
-- 'k 를 전체 표본에서 구한 결과(표본내)'와 '전반부로 구해 후반부에 적용한 결과(표본외)'를 모두 낸다.
+- 매도: 체결되면 평가액 중 목표 금액 초과분을 판다. (목표 이하면 매도 없음)
+- 매수: 체결되면 목표 대비 부족분의 BUY_FRAC 만큼 현금으로 산다. (현금 한도 내)
+- 목표 금액 방식 비교
+    · 고정 목표: 목표 금액을 처음 값으로 계속 유지
+    · 재설정 N일: N거래일마다 목표 금액을 '그 시점 총자산 x STOCK_FRACTION' 으로 갱신
+- 각 전략 옆에 '동일 평균 노출 보유' 벤치마크를 둔다.
+    전략의 평균 주식 비중과 같은 비중으로 한 번 사서 그대로 보유한 결과이다.
+    전략 수익이 '노출을 줄인 효과'인지 '지정가 매매 효과'인지 가르는 용도이다.
+- k 를 전체 표본에서 구한 결과(표본내)와 전반부로 구해 후반부에 적용한 결과(표본외)를 모두 낸다.
 
 사용법
     pip install yfinance pandas numpy
@@ -28,7 +33,7 @@ import yfinance as yf
 
 # ====================== 설정 ======================
 TICKER = "SOXL"
-WINDOWS = (10, 20, 60)      # 비교할 σ 윈도우 (거래일)
+WINDOWS = (10, 20, 60)      # 체결 빈도 안정성을 비교할 σ 윈도우 (거래일)
 HORIZON = 1                 # 체결 빈도 분석용 주문 유효 기간 (거래일). 매일 갱신이면 1
 
 # (매도 평균 N거래일에 1회, 매수 평균 M거래일에 1회) 목표 체결 빈도
@@ -36,6 +41,8 @@ HORIZON = 1                 # 체결 빈도 분석용 주문 유효 기간 (거�
 TARGETS = [(5, 60), (10, 120)]
 
 # --- 시뮬레이션 설정 ---
+SIM_WINDOW = 60             # 시뮬레이션에 쓸 σ 윈도우 (WINDOWS 안에 있어야 함)
+RESET_DAYS_LIST = (21, 63, 252)   # 목표 금액 재설정 주기 (거래일): 월/분기/연
 INITIAL_CAPITAL = 10_000.0  # 초기 자본($)
 STOCK_FRACTION = 0.5        # 초기 SOXL 비중 = 목표 금액 비율 (게시자 예시: 5천/1만)
 SELL_FRAC = 1.0             # 목표 초과분 중 매도 비율
@@ -62,8 +69,8 @@ def load_prices() -> pd.DataFrame:
 
 
 def rolling_sigma(df: pd.DataFrame, window: int) -> pd.Series:
-    log_ret = np.log(df["Close"] / df["Close"].shift(1))
-    return log_ret.rolling(window).std()
+    log_close = pd.Series(np.log(df["Close"].to_numpy()), index=df.index)
+    return log_close.diff().rolling(window).std()
 
 
 def build_z(df: pd.DataFrame, window: int, horizon: int) -> pd.DataFrame:
@@ -156,8 +163,14 @@ def _equity_stats(eq: pd.Series) -> dict:
     return {"최종자산($)": round(final, 0), "연환산(%)": round(cagr * 100, 1), "MDD(%)": round(mdd * 100, 1)}
 
 
-def simulate(px: pd.DataFrame, sigma: np.ndarray, ks: float, kb: float) -> dict:
-    """코어 포지션 시뮬레이션. t일 종가에 주문을 내고 t+1일 시가/고가/저가로 체결을 판정한다."""
+def simulate(
+    px: pd.DataFrame, sigma: np.ndarray, ks: float, kb: float, reset_days: int | None = None
+) -> tuple[dict, float]:
+    """
+    코어 포지션 시뮬레이션. t일 종가에 주문을 내고 t+1일 시가/고가/저가로 체결을 판정한다.
+    reset_days 가 있으면 그 주기마다 목표 금액을 (총자산 x STOCK_FRACTION)으로 갱신한다.
+    반환: (성과 지표, 평균 주식 비중)
+    """
     o, h, l, c = (px[x].to_numpy() for x in ("Open", "High", "Low", "Close"))
     n = len(c)
     fee = FEE_BPS / 10_000
@@ -174,6 +187,9 @@ def simulate(px: pd.DataFrame, sigma: np.ndarray, ks: float, kb: float) -> dict:
     n_sell = n_buy = both = 0
 
     for t in range(n - 1):
+        if reset_days and t > 0 and t % reset_days == 0:
+            target = STOCK_FRACTION * equity[t]
+
         s = sigma[t]
         sell_lim = c[t] * np.exp(ks * s)
         buy_lim = c[t] * np.exp(-kb * s)
@@ -210,20 +226,22 @@ def simulate(px: pd.DataFrame, sigma: np.ndarray, ks: float, kb: float) -> dict:
         cash_w[t + 1] = cash / equity[t + 1]
 
     eq = pd.Series(equity, index=px.index)
+    avg_stock_w = 1.0 - float(cash_w.mean())
     res = _equity_stats(eq)
     res.update(
         {
             "매도횟수": n_sell,
             "매수횟수": n_buy,
             "동일일 양방향": both,
-            "평균현금비중(%)": round(float(cash_w.mean()) * 100, 1),
+            "평균주식비중(%)": round(avg_stock_w * 100, 1),
             "현금소진일(%)": round(float((cash_w < 0.02).mean()) * 100, 1),
         }
     )
-    return res
+    return res, avg_stock_w
 
 
 def buy_and_hold(px: pd.DataFrame, stock_frac: float) -> dict:
+    """처음에 stock_frac 만큼 SOXL 을 사서 끝까지 보유 (나머지는 무이자 현금)."""
     c = px["Close"].to_numpy()
     fee = FEE_BPS / 10_000
     shares = INITIAL_CAPITAL * stock_frac / (c[0] * (1 + fee))
@@ -233,21 +251,40 @@ def buy_and_hold(px: pd.DataFrame, stock_frac: float) -> dict:
 
 
 def run_simulation(df: pd.DataFrame, z: dict, common: pd.Index, p_sell: float, p_buy: float) -> pd.DataFrame:
+    if SIM_WINDOW not in z:
+        raise ValueError("SIM_WINDOW 는 WINDOWS 안에 있어야 합니다.")
     half = common[len(common) // 2]
     slices = {
         "전체(표본내 k)": (common[0], None),
         "후반부(표본외 k)": (half, common[common < half]),
     }
+    sigma_all = rolling_sigma(df, SIM_WINDOW)
+    variants: list[tuple[str, int | None]] = [("고정목표", None)]
+    variants += [(f"재설정{d}일", d) for d in RESET_DAYS_LIST]
+
     rows = []
     for label, (start, fit_idx) in slices.items():
         px = df.loc[start:]
-        for w in WINDOWS:
-            zw = z[w]
-            fit = zw if fit_idx is None else zw.loc[fit_idx]
-            ks, kb = fit_k(fit["z_sell"], fit["z_buy"], p_sell, p_buy)
-            sigma = rolling_sigma(df, w).loc[start:].to_numpy()
-            r = simulate(px, sigma, ks, kb)
-            rows.append({"구간": label, "전략": f"코어 σ{w}일", "매도k": round(ks, 2), "매수k": round(kb, 2), **r})
+        zw = z[SIM_WINDOW]
+        fit = zw if fit_idx is None else zw.loc[fit_idx]
+        ks, kb = fit_k(fit["z_sell"], fit["z_buy"], p_sell, p_buy)
+        sigma = sigma_all.loc[start:].to_numpy()
+
+        for name, d in variants:
+            r, avg_w = simulate(px, sigma, ks, kb, d)
+            bh = buy_and_hold(px, avg_w)
+            rows.append(
+                {
+                    "구간": label,
+                    "전략": f"코어σ{SIM_WINDOW} {name}",
+                    "매도k": round(ks, 2),
+                    "매수k": round(kb, 2),
+                    **r,
+                    "동일노출보유 연환산(%)": bh["연환산(%)"],
+                    "동일노출보유 MDD(%)": bh["MDD(%)"],
+                    "초과수익(%p)": round(r["연환산(%)"] - bh["연환산(%)"], 1),
+                }
+            )
         for name, frac in (("B&H SOXL 100%", 1.0), (f"B&H SOXL {STOCK_FRACTION:.0%}+현금", STOCK_FRACTION)):
             rows.append({"구간": label, "전략": name, **buy_and_hold(px, frac)})
     return pd.DataFrame(rows)
@@ -256,17 +293,17 @@ def run_simulation(df: pd.DataFrame, z: dict, common: pd.Index, p_sell: float, p
 def run(df: pd.DataFrame):
     z_all = {w: build_z(df, w, HORIZON) for w in WINDOWS}
 
-    common = None
-    for d in z_all.values():
-        valid = d.dropna().index
-        common = valid if common is None else common.intersection(valid)
+    common = z_all[WINDOWS[0]].dropna().index
+    for w in WINDOWS[1:]:
+        common = common.intersection(z_all[w].dropna().index)
     z = {w: d.loc[common] for w, d in z_all.items()}
     sigma_ref = z[max(WINDOWS)]["sigma"]
 
     print(f"{TICKER} 표본: {common[0].date()} ~ {common[-1].date()} ({len(common)}거래일)")
     print(f"주문 유효 기간(체결 빈도 분석): {HORIZON}거래일\n")
 
-    freq_results, sim_results = [], []
+    freq_results: list[pd.DataFrame] = []
+    sim_results: list[pd.DataFrame] = []
     for n_sell, n_buy in TARGETS:
         p_sell, p_buy = 1 / n_sell, 1 / n_buy
         tag = f"{n_sell}일,{n_buy}일"
@@ -284,8 +321,8 @@ def run(df: pd.DataFrame):
         res.insert(0, "목표(매도,매수)", tag)
         freq_results.append(res)
 
-        print(f"[2] 코어 포지션 시뮬레이션 (초기 ${INITIAL_CAPITAL:,.0f}, SOXL {STOCK_FRACTION:.0%}, "
-              f"매수비율 {BUY_FRAC:.0%}, 비용 {FEE_BPS:g}bp)")
+        print(f"[2] 코어 포지션 시뮬레이션 (σ {SIM_WINDOW}일, 초기 ${INITIAL_CAPITAL:,.0f}, "
+              f"SOXL {STOCK_FRACTION:.0%}, 매수비율 {BUY_FRAC:.0%}, 비용 {FEE_BPS:g}bp)")
         sim = run_simulation(df, z, common, p_sell, p_buy)
         print(sim.to_string(index=False))
         print()
@@ -297,7 +334,7 @@ def run(df: pd.DataFrame):
 
 def main():
     df = load_prices()
-    freq, sim = run(df) # type: ignore
+    freq, sim = run(df)
     freq.to_csv(OUT_CSV, index=False, encoding="utf-8-sig")
     sim.to_csv(SIM_CSV, index=False, encoding="utf-8-sig")
     print(f"결과 저장: {OUT_CSV}, {SIM_CSV}")
