@@ -1,28 +1,29 @@
 {
-  "timestamp": "2026-12-02T18:00:46.211514",
+  "timestamp": "2026-12-03T21:59:38.195860",
   "total_score": 5,
   "degraded_signals": [
+    "Market Breadth",
     "Valuation Overheat"
   ],
   "signals": [
     {
       "name": "Yield Curve Inversion",
       "score": 0,
-      "detail": "Normal (+0.19%p) (+0)",
+      "detail": "Normal (+0.21%p) (+0)",
       "group": "leading",
       "data_ok": true
     },
     {
       "name": "Market Breadth",
       "score": 0,
-      "detail": "Market breadth stable (+0) | Market balance maintained (RSP/SPY ratio +2.1%) (+0)",
+      "detail": "Market Breadth data sync error (ValueError: yfinance returned only incomplete rows (all NaN))",
       "group": "confirm",
-      "data_ok": true
+      "data_ok": false
     },
     {
       "name": "Credit Spread",
       "score": 0,
-      "detail": "HY stable (3.51%) | IG stable (0.95%)",
+      "detail": "HY stable (3.48%) | IG stable (0.94%)",
       "group": "confirm",
       "data_ok": true
     },
@@ -36,7 +37,7 @@
     {
       "name": "Valuation Overheat",
       "score": 2,
-      "detail": "🚫 실시간 CAPE 조회 실패 (requests: 요청 실패 (ConnectionError) / 브라우저: scrapling 미설치 (우회 생략)) → 11일 전 캐시로 대체 | CAPE 36.44 (Critical) (cached) (+2) | ⚠️ 캐시 신선도 초과 (11일 > 기준 7일) — 값이 낡아 판정 근거로 쓸 수 없음 (판정 불가로 집계)",
+      "detail": "🚫 실시간 CAPE 조회 실패 (requests: 요청 실패 (ConnectionError) / 브라우저: scrapling 미설치 (우회 생략)) → 12일 전 캐시로 대체 | CAPE 36.44 (Critical) (cached) (+2) | ⚠️ 캐시 신선도 초과 (12일 > 기준 7일) — 값이 낡아 판정 근거로 쓸 수 없음 (판정 불가로 집계)",
       "group": "leading",
       "data_ok": false
     },
@@ -50,7 +51,7 @@
     {
       "name": "Momentum Strategy",
       "score": 1,
-      "detail": "SPX momentum healthy (9.3%) (+0) | Defensive sectors outperform growth (+2.2% gap) (+1)",
+      "detail": "SPX momentum healthy (8.5%) (+0) | Defensive sectors outperform growth (+2.9% gap) (+1)",
       "group": "confirm",
       "data_ok": true
     }
