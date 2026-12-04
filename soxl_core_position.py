@@ -34,14 +34,9 @@ HISTORY_PERIOD = "1y"       # 조회 기간 (윈도우 + 여유분 확보용)
 SELL_K = 1.1
 BUY_K = 3.0
 
-# 연율 변동성 구간별 권장 비중: (하한, 상한, SOXL 비중)
-# 주의: 급변장에서는 연율 변동성이 300%를 넘을 수 있어 마지막 구간에 고정된다.
-BANDS = [
-    (0.00, 0.50, 0.65),
-    (0.50, 0.70, 0.50),
-    (0.70, 0.90, 0.35),
-    (0.90, float("inf"), 0.20),
-]
+# 체결 시 수량 규칙 (알림 문구용, 백테스트 시뮬레이션과 같은 규칙)
+# 목표 금액은 본인이 정하는 값이며 이 코드는 보유 수량을 알지 못한다.
+BUY_FRAC = 0.4              # 목표 대비 부족분 중 매수할 비율
 
 NY_TZ = ZoneInfo("America/New_York")
 MARKET_CLOSE_HOUR = 16      # 뉴욕 시간 기준 정규장 마감
@@ -117,17 +112,9 @@ def calculate_limits(price: float, sigma: float) -> tuple[float, float]:
     return round(sell_price, 2), round(buy_price, 2)
 
 
-def get_target_weight(ann_vol: float) -> float:
-    for low, high, weight in BANDS:
-        if low <= ann_vol < high:
-            return weight
-    raise ValueError(f"비중 구간을 찾지 못했습니다: ann_vol={ann_vol}")
-
-
 def build_message(v: dict) -> str:
     price, sigma = v["price"], v["sigma"]
     sell_price, buy_price = calculate_limits(price, sigma)
-    weight = get_target_weight(v["ann_vol"])
 
     sell_pct = (sell_price / price - 1) * 100
     buy_pct = (buy_price / price - 1) * 100
@@ -151,9 +138,10 @@ def build_message(v: dict) -> str:
 • 매도 지정가: **`${sell_price:.2f}`** ({sell_pct:+.1f}%)
 • 매수 지정가: **`${buy_price:.2f}`** ({buy_pct:+.1f}%)
 
-**비중 제안**
-• 권장 {TICKER} 비중: **{weight:.0%}**
-• 권장 현금 비중: **{1 - weight:.0%}**
+**주문 수량 규칙 (증권사 앱에서 직접 계산)**
+• 매도 체결 시: 보유 평가액 중 **목표 금액을 초과한 만큼만** 매도 (목표 이하이면 매도하지 않음)
+• 매수 체결 시: 목표 금액 대비 **부족분의 약 {BUY_FRAC:.0%}**를 현금 한도 안에서 매수
+• 목표 금액은 본인이 정하는 값입니다 (고정 또는 주기적 재설정).
 
 ※ 지정가는 매 거래일 σ가 롤링되며 바뀝니다. 참고용 계산이며 투자 자문이 아닙니다."""
 
