@@ -27,7 +27,7 @@ def load_discord_webhook() -> str:
 DISCORD_WEBHOOK = load_discord_webhook()
 
 # 총 매수 예산 (USD) — 알림의 총 예산 대비 % 계산 기준
-TOTAL_BUDGET = 10000.0
+TOTAL_BUDGET = 1000.0
 
 # 매수 단계별 손절 비율 (1차: -20%, 2차: -15%, 3차: -12%)
 STAGE_STOP_LOSS_PCT = {
