@@ -17,9 +17,11 @@ SOXL 롤링 σ 윈도우별 지정가 체결 빈도 안정성 백테스트 + 코
 - 목표 금액 방식 비교
     · 고정 목표: 목표 금액을 처음 값으로 계속 유지
     · 재설정 N일: N거래일마다 목표 금액을 '그 시점 총자산 x STOCK_FRACTION' 으로 갱신
-- 각 전략 옆에 '동일 평균 노출 보유' 벤치마크를 둔다.
-    전략의 평균 주식 비중과 같은 비중으로 한 번 사서 그대로 보유한 결과이다.
-    전략 수익이 '노출을 줄인 효과'인지 '지정가 매매 효과'인지 가르는 용도이다.
+- 각 전략 옆에 '동일 평균 비중 리밸런싱' 벤치마크 두 가지를 둔다.
+    전략의 평균 주식 비중을 목표 비중으로 삼아 SOXL/현금 비중을 유지하는 단순 규칙이다.
+    · 임계값 방식: 비중이 목표 ±BAND(절대 %p)를 벗어나는 날 목표 비중으로 되돌림
+    · 월간 방식: BENCH_CAL_DAYS 거래일마다 목표 비중으로 되돌림
+    전략 수익이 '노출을 낮게 유지한 효과'인지 '지정가 매매 효과'인지 가르는 용도이다.
 - k 를 전체 표본에서 구한 결과(표본내)와 전반부로 구해 후반부에 적용한 결과(표본외)를 모두 낸다.
 
 사용법
@@ -49,6 +51,8 @@ SELL_FRAC = 1.0             # 목표 초과분 중 매도 비율
 BUY_FRAC = 0.4              # 목표 대비 부족분 중 매수 비율 (게시자 예시에서 약 40% 로 추정)
 FEE_BPS = 5.0               # 편도 거래비용(bp)
 CASH_YIELD = 0.0            # 현금 연 이자율 (0 이면 무이자)
+BAND = 0.05                # 벤치마크 임계값: 목표 비중 ± 5%p (절대값)
+BENCH_CAL_DAYS = 21         # 벤치마크 달력 방식 주기 (거래일, 약 1개월)
 
 OUT_CSV = "soxl_window_backtest_results.csv"
 SIM_CSV = "soxl_simulation_results.csv"
@@ -250,6 +254,51 @@ def buy_and_hold(px: pd.DataFrame, stock_frac: float) -> dict:
     return _equity_stats(eq)
 
 
+def rebalanced_benchmark(px: pd.DataFrame, target_w: float, mode: str) -> tuple[dict, int]:
+    """
+    SOXL 목표 비중 target_w 를 유지하는 단순 벤치마크 (종가 기준 리밸런싱).
+    mode="band": |현재 비중 - 목표| > BAND 인 날 목표 비중으로 되돌림
+    mode="calendar": BENCH_CAL_DAYS 거래일마다 목표 비중으로 되돌림
+    반환: (성과 지표, 리밸런싱 횟수)
+    """
+    c = px["Close"].to_numpy()
+    n = len(c)
+    fee = FEE_BPS / 10_000
+    daily_yield = (1 + CASH_YIELD) ** (1 / 252) - 1
+
+    cash = INITIAL_CAPITAL * (1 - target_w)
+    shares = INITIAL_CAPITAL * target_w / (c[0] * (1 + fee))
+    equity = np.empty(n)
+    equity[0] = cash + shares * c[0]
+    n_reb = 0
+
+    for t in range(1, n):
+        cash *= 1 + daily_yield
+        stock_val = shares * c[t]
+        eq = cash + stock_val
+        w = stock_val / eq
+        if mode == "band":
+            trigger = abs(w - target_w) > BAND
+        else:
+            trigger = t % BENCH_CAL_DAYS == 0
+
+        if trigger:
+            diff = target_w * eq - stock_val
+            if diff > 1e-9:
+                diff = min(diff, cash)
+                shares += diff / (c[t] * (1 + fee))
+                cash -= diff
+                n_reb += 1
+            elif diff < -1e-9:
+                shares -= -diff / c[t]
+                cash += -diff * (1 - fee)
+                n_reb += 1
+            eq = cash + shares * c[t]
+        equity[t] = eq
+
+    return _equity_stats(pd.Series(equity, index=px.index)), n_reb
+
+
 def run_simulation(df: pd.DataFrame, z: dict, common: pd.Index, p_sell: float, p_buy: float) -> pd.DataFrame:
     if SIM_WINDOW not in z:
         raise ValueError("SIM_WINDOW 는 WINDOWS 안에 있어야 합니다.")
@@ -272,7 +321,8 @@ def run_simulation(df: pd.DataFrame, z: dict, common: pd.Index, p_sell: float, p
 
         for name, d in variants:
             r, avg_w = simulate(px, sigma, ks, kb, d)
-            bh = buy_and_hold(px, avg_w)
+            b_band, n_band = rebalanced_benchmark(px, avg_w, "band")
+            b_cal, n_cal = rebalanced_benchmark(px, avg_w, "calendar")
             rows.append(
                 {
                     "구간": label,
@@ -280,9 +330,14 @@ def run_simulation(df: pd.DataFrame, z: dict, common: pd.Index, p_sell: float, p
                     "매도k": round(ks, 2),
                     "매수k": round(kb, 2),
                     **r,
-                    "동일노출보유 연환산(%)": bh["연환산(%)"],
-                    "동일노출보유 MDD(%)": bh["MDD(%)"],
-                    "초과수익(%p)": round(r["연환산(%)"] - bh["연환산(%)"], 1),
+                    "임계±5%p 연환산(%)": b_band["연환산(%)"],
+                    "임계±5%p MDD(%)": b_band["MDD(%)"],
+                    "임계 리밸런싱횟수": n_band,
+                    "월간 연환산(%)": b_cal["연환산(%)"],
+                    "월간 MDD(%)": b_cal["MDD(%)"],
+                    "월간 리밸런싱횟수": n_cal,
+                    "초과수익_임계(%p)": round(r["연환산(%)"] - b_band["연환산(%)"], 1),
+                    "초과수익_월간(%p)": round(r["연환산(%)"] - b_cal["연환산(%)"], 1),
                 }
             )
         for name, frac in (("B&H SOXL 100%", 1.0), (f"B&H SOXL {STOCK_FRACTION:.0%}+현금", STOCK_FRACTION)):
