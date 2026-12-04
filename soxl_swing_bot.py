@@ -26,6 +26,9 @@ def load_discord_webhook() -> str:
 
 DISCORD_WEBHOOK = load_discord_webhook()
 
+# 총 매수 예산 (USD) — 알림의 총 예산 대비 % 계산 기준
+TOTAL_BUDGET = 10000.0
+
 # ---------------------------------------------------------
 # [메모리 상태 설정] JSON 파일 없이 코드 내에서 직접 관리
 # 필요 시 현재 실제 포지션에 맞게 값을 수정해 사용하세요.
@@ -39,12 +42,23 @@ POSITION_STATE = {
     "last_action_date": "",
 }
 
-# 3분할 매수 비중 (총 예산의 30% / 35% / 35%)
+# 3분할 매수 비중 (총 예산의 30% / 35% / 35% -> 누적 30% / 65% / 100%)
 BUY_SPLIT_WEIGHTS = [0.30, 0.35, 0.35]
 
-# 3분할 매도 비중 (추세장은 초반 매도 축소, 비추세장은 초반 차익 실현 확대)
+# 3분할 매도 비중 (보유 수량 기준 축소 비율)
 TREND_SELL_SPLIT_WEIGHTS = [0.25, 0.35, 0.40]
 RANGE_SELL_SPLIT_WEIGHTS = [0.40, 0.35, 0.25]
+
+
+def get_buy_stage_budget_pct(buy_stage: int) -> float:
+    clamped = max(0, min(buy_stage, len(BUY_SPLIT_WEIGHTS)))
+    return sum(BUY_SPLIT_WEIGHTS[:clamped]) * 100.0
+
+
+def get_position_budget_pct(shares: float, price: float, total_budget: float) -> float:
+    if total_budget <= 0 or shares <= 0:
+        return 0.0
+    return ((shares * price) / total_budget) * 100.0
 
 
 def add_indicators(
@@ -140,7 +154,7 @@ def score_row(df: pd.DataFrame, buy_threshold: int = 65, sell_threshold: int = 6
     return d
 
 
-def evaluate_action(row: pd.Series, date_str: str, state: dict, total_budget: float = 10000.0):
+def evaluate_action(row: pd.Series, date_str: str, state: dict, total_budget: float = TOTAL_BUDGET):
     price = float(row["Close"])
     support = float(row["support_5d"]) if pd.notna(row["support_5d"]) else price * 0.92
     is_uptrend = bool(row["is_uptrend"])
@@ -155,9 +169,10 @@ def evaluate_action(row: pd.Series, date_str: str, state: dict, total_budget: fl
         effective_stop = max(state["stop_price"], support) if state["stop_price"] > 0 else support
         if price < effective_stop:
             sold_shares = state["shares"]
+            sold_budget_pct = get_position_budget_pct(sold_shares, price, total_budget)
             action = "STOP_LOSS"
             detail = (
-                f"지지선(${effective_stop:.2f}) 이탈 → 잔여 {sold_shares:.4f}주 전량 손절 "
+                f"지지선(${effective_stop:.2f}) 이탈 → 잔여 {sold_shares:.4f}주(총예산 {sold_budget_pct:.1f}%) 전량 손절 "
                 f"(평단 ${state['avg_entry']:.2f} → 청산가 ${price:.2f})"
             )
             state.update({
@@ -173,6 +188,7 @@ def evaluate_action(row: pd.Series, date_str: str, state: dict, total_budget: fl
     # 2. 3분할 매수
     if buy_sig and state["buy_stage"] < 3 and state["last_action_date"] != date_str:
         weight = BUY_SPLIT_WEIGHTS[state["buy_stage"]]
+        step_budget_pct = weight * 100.0
         alloc_cash = total_budget * weight
         add_shares = alloc_cash / price
 
@@ -187,13 +203,14 @@ def evaluate_action(row: pd.Series, date_str: str, state: dict, total_budget: fl
         state["buy_stage"] += 1
         state["sell_stage"] = 0
 
+        cum_budget_pct = get_buy_stage_budget_pct(state["buy_stage"])
         new_stop = min(support, price * 0.92)
         state["stop_price"] = max(state["stop_price"], new_stop) if state["stop_price"] > 0 else new_stop
         state["last_action_date"] = date_str
 
         action = f"BUY_{state['buy_stage']}/3"
         detail = (
-            f"{state['buy_stage']}차 분할 매수({weight*100:.0f}%, ${alloc_cash:.0f}) → "
+            f"{state['buy_stage']}차 매수: 총예산 {step_budget_pct:.0f}% 추가(${alloc_cash:.0f}, 누적 {cum_budget_pct:.0f}%) → "
             f"+{add_shares:.4f}주 (총 {new_shares:.4f}주, 평단 ${state['avg_entry']:.2f}, 손절선 ${state['stop_price']:.2f})"
         )
         return action, detail
@@ -203,9 +220,12 @@ def evaluate_action(row: pd.Series, date_str: str, state: dict, total_budget: fl
         weights = TREND_SELL_SPLIT_WEIGHTS if is_uptrend else RANGE_SELL_SPLIT_WEIGHTS
         sell_ratio = weights[state["sell_stage"]]
         sell_shares = state["shares"] * sell_ratio
+        sell_budget_pct = get_position_budget_pct(sell_shares, price, total_budget)
 
         state["shares"] -= sell_shares
         state["sell_stage"] += 1
+        rem_budget_pct = get_position_budget_pct(state["shares"], price, total_budget)
+
         if price > state["avg_entry"]:
             state["stop_price"] = max(state["stop_price"], state["avg_entry"])
         state["last_action_date"] = date_str
@@ -213,8 +233,8 @@ def evaluate_action(row: pd.Series, date_str: str, state: dict, total_budget: fl
         regime_label = "추세장" if is_uptrend else "비추세장"
         action = f"SELL_{state['sell_stage']}/3"
         detail = (
-            f"[{regime_label}] {state['sell_stage']}차 분할 매도(보유의 {sell_ratio*100:.0f}%, {sell_shares:.4f}주) → "
-            f"잔여 {state['shares']:.4f}주, 보호손절선 ${state['stop_price']:.2f}"
+            f"[{regime_label}] {state['sell_stage']}차 매도: 보유의 {sell_ratio*100:.0f}% 축소 "
+            f"(총예산 약 {sell_budget_pct:.1f}% 매도, 잔여 총예산 약 {rem_budget_pct:.1f}%, 보호손절선 ${state['stop_price']:.2f})"
         )
         if state["shares"] <= 1e-6:
             state.update({
@@ -229,10 +249,19 @@ def evaluate_action(row: pd.Series, date_str: str, state: dict, total_budget: fl
     return action, detail
 
 
-def send_discord_alert(webhook: str, ticker: str, row: pd.Series, date_str: str, action: str, detail: str, state: dict):
+def send_discord_alert(webhook: str, ticker: str, row: pd.Series, date_str: str, action: str, detail: str, state: dict, total_budget: float = TOTAL_BUDGET):
     if not webhook:
         print("[알림 경고] DISCORD_WEBHOOK 환경변수 또는 .env 값이 설정되지 않았습니다.")
         return
+
+    price = float(row["Close"])
+    buy_cum_pct = get_buy_stage_budget_pct(state["buy_stage"])
+    next_buy_pct = BUY_SPLIT_WEIGHTS[state["buy_stage"]] * 100.0 if state["buy_stage"] < 3 else 0.0
+    pos_budget_pct = get_position_budget_pct(state["shares"], price, total_budget)
+
+    sell_weights = TREND_SELL_SPLIT_WEIGHTS if bool(row["is_uptrend"]) else RANGE_SELL_SPLIT_WEIGHTS
+    next_sell_share_pct = sell_weights[state["sell_stage"]] * 100.0 if (state["shares"] > 0 and state["sell_stage"] < 3) else 0.0
+    next_sell_budget_pct = pos_budget_pct * (next_sell_share_pct / 100.0)
 
     color_map = {
         "BUY_1/3": 0x2ECC71,
@@ -248,15 +277,16 @@ def send_discord_alert(webhook: str, ticker: str, row: pd.Series, date_str: str,
     regime = "상승 추세장" if bool(row["is_uptrend"]) else "비추세/조정장"
 
     embed = {
-        "title": f"[{ticker}] {action} | 종가 ${float(row['Close']):.2f}",
+        "title": f"[{ticker}] {action} | 종가 ${price:.2f}",
         "description": f"**기준일**: {date_str} | **국면**: {regime}\n{detail}",
         "color": color,
         "fields": [
             {
-                "name": "점수 & 분할 단계",
+                "name": "점수 & 분할 단계 (총예산 기준 %)",
                 "value": (
                     f"• 매수/매도 점수: **{int(row['buy_score'])}점** / **{int(row['sell_score'])}점**\n"
-                    f"• 매수 단계: **{state['buy_stage']}/3** | 매도 단계: **{state['sell_stage']}/3**"
+                    f"• 매수 단계: **{state['buy_stage']}/3** (누적 총예산 **{buy_cum_pct:.0f}%** / 다음 **{next_buy_pct:.0f}%**)\n"
+                    f"• 매도 단계: **{state['sell_stage']}/3** (현재 보유 총예산 **{pos_budget_pct:.1f}%** / 다음 축소 **총예산 약 {next_sell_budget_pct:.1f}%**)"
                 ),
                 "inline": False,
             },
@@ -304,9 +334,10 @@ def main():
     latest = df.iloc[-1]
     date_str = df.index[-1].strftime("%Y-%m-%d")
 
-    action, detail = evaluate_action(latest, date_str, POSITION_STATE, total_budget=10000.0)
+    action, detail = evaluate_action(latest, date_str, POSITION_STATE, total_budget=TOTAL_BUDGET)
     print(f"[{date_str}] {ticker} -> {action}: {detail}")
-    send_discord_alert(DISCORD_WEBHOOK, ticker, latest, date_str, action, detail, POSITION_STATE)
+    send_discord_alert(DISCORD_WEBHOOK, ticker, latest, date_str, action, detail, POSITION_STATE, total_budget=TOTAL_BUDGET)
+
 
 if __name__ == "__main__":
     main()
