@@ -1,20 +1,33 @@
-"""SOXL 3분할 스윙 전략 — 순수 로직 모듈 (네트워크/파일 I/O 없음).
+"""SOXL 3분할 스윙 봇 (단일 파일).
 
-백테스트(backtest.py)와 실전 알림(soxl_alert.py)이 이 모듈을 공유한다.
+구성:
+  1) 전략 로직 — 설정/상태/지표/점수/주문 결정/체결 (I/O 없음)
+  2) 실전 알림 — 데이터 수집, 수동 상태 입력, 디스코드 전송
 
 흐름:  compute_signals() → decide() → apply_order()
   - decide():      오늘 종가 기준으로 "무엇을 할지"만 결정 (상태 변경 없음)
   - apply_order(): 체결가를 받아 상태를 갱신하고 체결 결과(Fill)를 반환
+
+실행:   python soxl_swing_bot.py      (미국 장 마감 후 실행)
+백테스트: python backtest.py          (이 파일의 전략 로직을 import해서 사용)
 """
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, field
+import os
+from dataclasses import dataclass, replace
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
+import requests
+import yfinance as yf
 
 
+# ===========================================================================
+# 1. 전략 로직
+# ===========================================================================
 # ---------------------------------------------------------------------------
 # 설정
 # ---------------------------------------------------------------------------
@@ -294,3 +307,197 @@ def apply_order(
         return Fill("SELL", stage, qty, price, qty * price, f"SELL_{stage}/3")
 
     raise ValueError(f"unknown order kind: {order.kind}")
+
+
+# ===========================================================================
+# 2. 실전 알림
+# ===========================================================================
+TICKER = "SOXL"
+CFG = Config(total_budget=1000.0)
+
+# ---------------------------------------------------------------------------
+# [수동 상태] 체결 후 직접 수정하는 값
+#   sell_base_shares: 매도를 이미 시작했다면(sell_stage >= 1) 첫 매도 직전 보유 수량.
+#                     매도 전(sell_stage = 0)이면 0으로 두면 된다.
+# ---------------------------------------------------------------------------
+INITIAL_STATE = PositionState(
+    shares=0.0,
+    avg_entry=0.0,
+    buy_stage=0,
+    sell_stage=0,
+    sell_base_shares=0.0,
+)
+
+COLORS = {
+    "BUY_1/3": 0x2ECC71, "BUY_2/3": 0x27AE60, "BUY_3/3": 0x1E8449,
+    "SELL_1/3": 0xF39C12, "SELL_2/3": 0xE67E22, "SELL_3/3": 0xD35400,
+    "STOP_LOSS": 0xE74C3C, "HOLD": 0x95A5A6,
+}
+
+
+# ---------------------------------------------------------------------------
+# 설정 / 데이터
+# ---------------------------------------------------------------------------
+def load_discord_webhook() -> str:
+    val = os.getenv("DISCORD_WEBHOOK", "").strip()
+    if val:
+        return val
+    env_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
+    if os.path.exists(env_path):
+        with open(env_path, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if line and not line.startswith("#") and "=" in line:
+                    key, v = line.split("=", 1)
+                    if key.strip() == "DISCORD_WEBHOOK":
+                        return v.strip().strip('"').strip("'")
+    return ""
+
+
+def fetch_daily(ticker: str) -> pd.DataFrame | None:
+    raw = yf.download(ticker, period="1y", interval="1d", auto_adjust=True, progress=False)
+    if raw is None or raw.empty:
+        return None
+    if isinstance(raw.columns, pd.MultiIndex):
+        raw.columns = raw.columns.get_level_values(0)
+    raw.index = pd.to_datetime(raw.index).tz_localize(None)
+    return drop_incomplete_bar(raw)
+
+
+def drop_incomplete_bar(df: pd.DataFrame) -> pd.DataFrame:
+    """장중에 실행했다면 아직 마감되지 않은 마지막 일봉을 제거한다."""
+    now = datetime.now(ZoneInfo("America/New_York"))
+    if df.index[-1].date() == now.date() and now.hour < 16:
+        return df.iloc[:-1]
+    return df
+
+
+# ---------------------------------------------------------------------------
+# 알림 메시지
+# ---------------------------------------------------------------------------
+def next_plan_lines(cfg: Config, state: PositionState, price: float, uptrend: bool) -> tuple[str, str]:
+    if state.buy_stage < len(cfg.buy_weights) and price > 0:
+        stage = state.buy_stage + 1
+        weight = cfg.buy_weights[state.buy_stage]
+        cash = cfg.total_budget * weight
+        add = cash / price
+        prev_avg = state.avg_entry if state.shares > 0 else price
+        est_avg = (prev_avg * state.shares + price * add) / (state.shares + add)
+        est_stop = round(est_avg * (1 - stage_stop_pct(cfg, stage)), 2)
+        buy_line = (f"🟢 **다음 매수({stage}/3차)**: 총예산 **{weight*100:.0f}%**(${cash:,.0f}) → "
+                    f"예상 평단 **${est_avg:.2f}** / 손절(-{stage_stop_pct(cfg, stage)*100:.0f}%) **${est_stop:.2f}**")
+    else:
+        buy_line = "🟢 **다음 매수**: **완료(3/3차 진입)**"
+
+    n_sell = len(cfg.range_sell_weights)
+    if state.shares > 0 and state.sell_stage < n_sell:
+        stage = state.sell_stage + 1
+        qty = planned_sell_shares(cfg, state, uptrend)
+        base = state.shares if state.sell_stage == 0 else state.sell_base_shares
+        sell_line = (f"🔴 **다음 매도({stage}/3차)**: **{qty:.4f}주**(시작 보유 {base:.4f}주의 "
+                     f"{qty/base*100:.0f}%) → 총예산 약 **{budget_pct(cfg, qty, price):.1f}%**")
+    elif state.shares > 0:
+        sell_line = "🔴 **다음 매도**: **완료(3/3차 축소)**"
+    else:
+        sell_line = "🔴 **다음 매도**: **미보유(포지션 없음)**"
+    return buy_line, sell_line
+
+
+def build_embed(cfg: Config, ticker: str, row: pd.Series, date_str: str,
+                label: str, detail: str, state: PositionState) -> dict:
+    price = float(row["Close"])
+    uptrend = bool(row["is_uptrend"])
+    buy_line, sell_line = next_plan_lines(cfg, state, price, uptrend)
+    sp = stop_price(cfg, state)
+    return {
+        "title": f"[{ticker}] {label} | 📌 종가 ${price:.2f}",
+        "description": (f"📅 **기준일**: {date_str} | 🌊 **국면**: {'상승 추세장' if uptrend else '비추세/조정장'}\n"
+                        f"💡 **상태**: {detail}"),
+        "color": COLORS.get(label, 0x95A5A6),
+        "fields": [
+            {
+                "name": "📊 점수 & 현재 단계 (총예산 기준 %)",
+                "value": (
+                    f"🎯 **매수/매도 점수**: **{int(row['buy_score'])}점** / **{int(row['sell_score'])}점**\n"
+                    f"📦 **현재 매수/매도**: **{state.buy_stage}/3**(누적 **{cum_buy_pct(cfg, state.buy_stage):.0f}%**) / "
+                    f"**{state.sell_stage}/3**(보유 총예산 **{budget_pct(cfg, state.shares, price):.1f}%**)\n"
+                    f"{buy_line}\n{sell_line}"
+                ),
+                "inline": False,
+            },
+            {
+                "name": "💼 포지션 & 기술 지표",
+                "value": (
+                    f"💰 **보유 수량**: **{state.shares:.4f}주** (평단 **${state.avg_entry:.2f}**, "
+                    f"손절 -{stage_stop_pct(cfg, state.buy_stage)*100:.0f}% **${sp:.2f}**)\n"
+                    f"🛡️ **5일 지지선**: **${float(row['support_5d']):.2f}** | "
+                    f"📉 **BOLL 하단**: **${float(row['boll_lower']):.2f}**\n"
+                    f"📈 **MACD Hist**: **{float(row['macd_hist']):.3f}** | "
+                    f"📊 **K/D/J**: **{float(row['kdj_k']):.1f}** / **{float(row['kdj_d']):.1f}** / **{float(row['kdj_j']):.1f}**"
+                ),
+                "inline": False,
+            },
+        ],
+    }
+
+
+def send_discord(webhook: str, embed: dict) -> None:
+    if not webhook:
+        print("[알림 경고] DISCORD_WEBHOOK 환경변수 또는 .env 값이 설정되지 않았습니다.")
+        return
+    try:
+        res = requests.post(webhook, json={"username": "SOXL 3-Split Bot", "embeds": [embed]}, timeout=10)
+    except requests.RequestException as e:
+        print(f"디스코드 전송 오류: {e}")
+        return
+    print("디스코드 알림 전송 성공" if res.status_code in (200, 204)
+          else f"디스코드 전송 실패 ({res.status_code}): {res.text}")
+
+
+# ---------------------------------------------------------------------------
+# 실행
+# ---------------------------------------------------------------------------
+def describe_fill(cfg: Config, label: str, fill, state: PositionState, before: PositionState) -> str:
+    if fill.kind == "STOP_LOSS":
+        return (f"손절가(${stop_price(cfg, before):.2f}) 이탈 → {fill.shares:.4f}주 전량 청산 "
+                f"(평단 ${before.avg_entry:.2f} → ${fill.price:.2f})")
+    if fill.kind == "BUY":
+        return (f"{fill.stage}차 매수: +{fill.shares:.4f}주(${-fill.cash_flow:,.0f}, 누적 "
+                f"{cum_buy_pct(cfg, fill.stage):.0f}%) → 총 {state.shares:.4f}주, 평단 ${state.avg_entry:.2f}")
+    return (f"{fill.stage}차 매도: {fill.shares:.4f}주 매도(총예산 약 {budget_pct(cfg, fill.shares, fill.price):.1f}%), "
+            f"잔여 {state.shares:.4f}주")
+
+
+def main() -> None:
+    raw = fetch_daily(TICKER)
+    if raw is None or raw.empty:
+        print(f"[{TICKER}] 일봉 데이터를 불러오지 못했습니다.")
+        return
+
+    df = compute_signals(raw, CFG)
+    latest = df.iloc[-1]
+    need = ["boll_lower", "macd_hist", "kdj_k", "ma_trend", "support_5d"]
+    if latest[need].isna().any():
+        print(f"[{TICKER}] 지표 계산에 필요한 데이터가 부족합니다.")
+        return
+    date_str = df.index[-1].strftime("%Y-%m-%d")
+
+    before = replace(INITIAL_STATE)
+    state = replace(INITIAL_STATE)  # 알림용 시뮬레이션 상태 (원본 상태는 보존)
+    order = decide(CFG, state, latest, date_str)
+
+    if order is None:
+        label, detail = "HOLD", "조건 미충족 — 관망 유지"
+    else:
+        fill = apply_order(CFG, state, order, float(latest["Close"]))
+        if fill is None:
+            label, detail = "HOLD", "주문 체결 불가(수량 0) — 관망"
+        else:
+            label, detail = fill.label, describe_fill(CFG, fill.label, fill, state, before)
+
+    print(f"[{date_str}] {TICKER} -> {label}: {detail}")
+    send_discord(load_discord_webhook(), build_embed(CFG, TICKER, latest, date_str, label, detail, state))
+
+
+if __name__ == "__main__":
+    main()
