@@ -1,0 +1,305 @@
+import json
+import os
+import numpy as np
+import pandas as pd
+import requests
+import yfinance as yf
+
+
+def load_discord_webhook() -> str:
+    env_val = os.getenv("DISCORD_WEBHOOK", "").strip()
+    if env_val:
+        return env_val
+
+    env_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
+    if os.path.exists(env_path):
+        with open(env_path, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                key, val = line.split("=", 1)
+                if key.strip() == "DISCORD_WEBHOOK":
+                    return val.strip().strip('"').strip("'")
+    return ""
+
+
+DISCORD_WEBHOOK = load_discord_webhook()
+
+# ---------------------------------------------------------
+# [메모리 상태 설정] JSON 파일 없이 코드 내에서 직접 관리
+# 필요 시 현재 실제 포지션에 맞게 값을 수정해 사용하세요.
+# ---------------------------------------------------------
+POSITION_STATE = {
+    "shares": 0.0,         # 현재 보유 수량
+    "avg_entry": 0.0,      # 평균 매수가
+    "buy_stage": 0,        # 매수 단계 (0 ~ 3)
+    "sell_stage": 0,       # 매도 단계 (0 ~ 3)
+    "stop_price": 0.0,     # 손절 기준가
+    "last_action_date": "",
+}
+
+# 3분할 매수 비중 (총 예산의 30% / 35% / 35%)
+BUY_SPLIT_WEIGHTS = [0.30, 0.35, 0.35]
+
+# 3분할 매도 비중 (추세장은 초반 매도 축소, 비추세장은 초반 차익 실현 확대)
+TREND_SELL_SPLIT_WEIGHTS = [0.25, 0.35, 0.40]
+RANGE_SELL_SPLIT_WEIGHTS = [0.40, 0.35, 0.25]
+
+
+def add_indicators(
+    df: pd.DataFrame,
+    boll_period: int = 20,
+    boll_std: float = 2.0,
+    ma_trend: int = 50,
+    macd_fast: int = 12,
+    macd_slow: int = 26,
+    macd_signal: int = 9,
+    kdj_n: int = 9,
+    kdj_m1: int = 3,
+    kdj_m2: int = 3,
+) -> pd.DataFrame:
+    data = df.copy()
+
+    # 볼린저 밴드 & 추세 이평선
+    data["boll_mid"] = data["Close"].rolling(boll_period).mean()
+    rolling_std = data["Close"].rolling(boll_period).std()
+    data["boll_upper"] = data["boll_mid"] + boll_std * rolling_std
+    data["boll_lower"] = data["boll_mid"] - boll_std * rolling_std
+    data["ma_50"] = data["Close"].rolling(ma_trend).mean()
+
+    # 추세 필터: 종가 > 20일선(볼린저 중심) & 20일선/50일선 상향 기울기
+    data["is_uptrend"] = (
+        (data["Close"] > data["boll_mid"])
+        & (data["boll_mid"] > data["boll_mid"].shift(3))
+        & (data["ma_50"] >= data["ma_50"].shift(3))
+    )
+
+    # MACD
+    ema_fast = data["Close"].ewm(span=macd_fast, adjust=False).mean()
+    ema_slow = data["Close"].ewm(span=macd_slow, adjust=False).mean()
+    data["macd"] = ema_fast - ema_slow
+    data["macd_signal"] = data["macd"].ewm(span=macd_signal, adjust=False).mean()
+    data["macd_hist"] = data["macd"] - data["macd_signal"]
+
+    # KDJ
+    low_n = data["Low"].rolling(kdj_n).min()
+    high_n = data["High"].rolling(kdj_n).max()
+    rsv = ((data["Close"] - low_n) / (high_n - low_n).replace(0, np.nan)) * 100
+    rsv = rsv.fillna(50)
+
+    k_vals, d_vals = [], []
+    k_prev, d_prev = 50.0, 50.0
+    for val in rsv:
+        k_curr = ((kdj_m1 - 1) * k_prev + val) / kdj_m1
+        d_curr = ((kdj_m2 - 1) * d_prev + k_curr) / kdj_m2
+        k_vals.append(k_curr)
+        d_vals.append(d_curr)
+        k_prev, d_prev = k_curr, d_curr
+
+    data["kdj_k"] = k_vals
+    data["kdj_d"] = d_vals
+    data["kdj_j"] = 3 * data["kdj_k"] - 2 * data["kdj_d"]
+
+    # 직전 5일 저점 지지선
+    data["support_5d"] = data["Low"].rolling(5).min().shift(1)
+    return data
+
+
+def score_row(df: pd.DataFrame, buy_threshold: int = 65, sell_threshold: int = 60) -> pd.DataFrame:
+    d = df.copy()
+
+    # 매수 점수 (100점 만점)
+    cond_boll_buy = (d["Close"] <= d["boll_lower"] * 1.05).astype(int) * 35
+    macd_gc = (d["macd"] > d["macd_signal"]) & (d["macd"].shift(1) <= d["macd_signal"].shift(1))
+    macd_hist_rising = d["macd_hist"] > d["macd_hist"].shift(1)
+    cond_macd_buy = (macd_gc & macd_hist_rising).astype(int) * 35
+
+    kdj_gc = (d["kdj_k"] > d["kdj_d"]) & (d["kdj_k"].shift(1) <= d["kdj_d"].shift(1))
+    holds_support = d["Close"] >= d["support_5d"]
+    cond_kdj_buy = (kdj_gc & (d["kdj_k"] < 55) & holds_support).astype(int) * 30
+
+    d["buy_score"] = cond_boll_buy + cond_macd_buy + cond_kdj_buy
+    d["buy_signal"] = d["buy_score"] >= buy_threshold
+
+    # 매도 점수 (100점 만점)
+    kdj_dc = (d["kdj_k"] < d["kdj_d"]) & (d["kdj_k"].shift(1) >= d["kdj_d"].shift(1))
+    overbought = (d["kdj_k"] > 75) | (d["kdj_j"] > 90)
+    cond_kdj_sell = (overbought & kdj_dc).astype(int) * 45
+
+    macd_weakening = (d["macd_hist"] < d["macd_hist"].shift(1)) & (
+        d["macd_hist"].shift(1) < d["macd_hist"].shift(2)
+    )
+    mom_k_threshold = np.where(d["is_uptrend"], 68.0, 58.0)
+    cond_macd_sell = (macd_weakening & (d["kdj_k"] > mom_k_threshold)).astype(int) * 35
+
+    near_upper_boll = (d["Close"] >= d["boll_upper"] * 0.98).astype(int) * 20
+
+    d["sell_score"] = cond_kdj_sell + cond_macd_sell + near_upper_boll
+    d["sell_signal"] = d["sell_score"] >= sell_threshold
+    return d
+
+
+def evaluate_action(row: pd.Series, date_str: str, state: dict, total_budget: float = 10000.0):
+    price = float(row["Close"])
+    support = float(row["support_5d"]) if pd.notna(row["support_5d"]) else price * 0.92
+    is_uptrend = bool(row["is_uptrend"])
+    buy_sig = bool(row["buy_signal"])
+    sell_sig = bool(row["sell_signal"])
+
+    action = "HOLD"
+    detail = "조건 미충족 — 관망 유지"
+
+    # 1. 지지선 이탈 손절 우선 체크
+    if state["shares"] > 0:
+        effective_stop = max(state["stop_price"], support) if state["stop_price"] > 0 else support
+        if price < effective_stop:
+            sold_shares = state["shares"]
+            action = "STOP_LOSS"
+            detail = (
+                f"지지선(${effective_stop:.2f}) 이탈 → 잔여 {sold_shares:.4f}주 전량 손절 "
+                f"(평단 ${state['avg_entry']:.2f} → 청산가 ${price:.2f})"
+            )
+            state.update({
+                "shares": 0.0,
+                "avg_entry": 0.0,
+                "buy_stage": 0,
+                "sell_stage": 0,
+                "stop_price": 0.0,
+                "last_action_date": date_str,
+            })
+            return action, detail
+
+    # 2. 3분할 매수
+    if buy_sig and state["buy_stage"] < 3 and state["last_action_date"] != date_str:
+        weight = BUY_SPLIT_WEIGHTS[state["buy_stage"]]
+        alloc_cash = total_budget * weight
+        add_shares = alloc_cash / price
+
+        prev_shares = state["shares"]
+        new_shares = prev_shares + add_shares
+        state["avg_entry"] = (
+            (state["avg_entry"] * prev_shares + price * add_shares) / new_shares
+            if new_shares > 0
+            else price
+        )
+        state["shares"] = new_shares
+        state["buy_stage"] += 1
+        state["sell_stage"] = 0
+
+        new_stop = min(support, price * 0.92)
+        state["stop_price"] = max(state["stop_price"], new_stop) if state["stop_price"] > 0 else new_stop
+        state["last_action_date"] = date_str
+
+        action = f"BUY_{state['buy_stage']}/3"
+        detail = (
+            f"{state['buy_stage']}차 분할 매수({weight*100:.0f}%, ${alloc_cash:.0f}) → "
+            f"+{add_shares:.4f}주 (총 {new_shares:.4f}주, 평단 ${state['avg_entry']:.2f}, 손절선 ${state['stop_price']:.2f})"
+        )
+        return action, detail
+
+    # 3. 3분할 매도
+    if sell_sig and state["shares"] > 0 and state["sell_stage"] < 3 and state["last_action_date"] != date_str:
+        weights = TREND_SELL_SPLIT_WEIGHTS if is_uptrend else RANGE_SELL_SPLIT_WEIGHTS
+        sell_ratio = weights[state["sell_stage"]]
+        sell_shares = state["shares"] * sell_ratio
+
+        state["shares"] -= sell_shares
+        state["sell_stage"] += 1
+        if price > state["avg_entry"]:
+            state["stop_price"] = max(state["stop_price"], state["avg_entry"])
+        state["last_action_date"] = date_str
+
+        regime_label = "추세장" if is_uptrend else "비추세장"
+        action = f"SELL_{state['sell_stage']}/3"
+        detail = (
+            f"[{regime_label}] {state['sell_stage']}차 분할 매도(보유의 {sell_ratio*100:.0f}%, {sell_shares:.4f}주) → "
+            f"잔여 {state['shares']:.4f}주, 보호손절선 ${state['stop_price']:.2f}"
+        )
+        if state["shares"] <= 1e-6:
+            state.update({
+                "shares": 0.0,
+                "avg_entry": 0.0,
+                "buy_stage": 0,
+                "sell_stage": 0,
+                "stop_price": 0.0,
+            })
+        return action, detail
+
+    return action, detail
+
+
+def send_discord_alert(webhook: str, ticker: str, row: pd.Series, date_str: str, action: str, detail: str, state: dict):
+    if not webhook:
+        print("[알림 경고] DISCORD_WEBHOOK 환경변수 또는 .env 값이 설정되지 않았습니다.")
+        return
+
+    color_map = {
+        "BUY_1/3": 0x2ECC71,
+        "BUY_2/3": 0x27AE60,
+        "BUY_3/3": 0x1E8449,
+        "SELL_1/3": 0xF39C12,
+        "SELL_2/3": 0xE67E22,
+        "SELL_3/3": 0xD35400,
+        "STOP_LOSS": 0xE74C3C,
+        "HOLD": 0x95A5A6,
+    }
+    color = color_map.get(action, 0x95A5A6)
+    regime = "상승 추세장" if bool(row["is_uptrend"]) else "비추세/조정장"
+
+    embed = {
+        "title": f"[{ticker}] {action} | 종가 ${float(row['Close']):.2f}",
+        "description": f"**기준일**: {date_str} | **국면**: {regime}\n{detail}",
+        "color": color,
+        "fields": [
+            {
+                "name": "점수 & 분할 단계",
+                "value": (
+                    f"• 매수/매도 점수: **{int(row['buy_score'])}점** / **{int(row['sell_score'])}점**\n"
+                    f"• 매수 단계: **{state['buy_stage']}/3** | 매도 단계: **{state['sell_stage']}/3**"
+                ),
+                "inline": False,
+            },
+            {
+                "name": "포지션 & 지표",
+                "value": (
+                    f"• 보유 수량: **{state['shares']:.4f}주** (평단 ${state['avg_entry']:.2f}, 손절가 ${state['stop_price']:.2f})\n"
+                    f"• 5일 지지선: ${float(row['support_5d']):.2f} | BOLL 하단: ${float(row['boll_lower']):.2f}\n"
+                    f"• MACD Hist: {float(row['macd_hist']):.3f} | K/D/J: {float(row['kdj_k']):.1f}/{float(row['kdj_d']):.1f}/{float(row['kdj_j']):.1f}"
+                ),
+                "inline": False,
+            },
+        ],
+    }
+
+    res = requests.post(
+        webhook,
+        data=json.dumps({"username": "SOXL 3-Split Bot", "embeds": [embed]}),
+        headers={"Content-Type": "application/json"},
+        timeout=10,
+    )
+    if res.status_code == 204:
+        print("디스코드 알림 전송 성공")
+    else:
+        print(f"디스코드 전송 실패 ({res.status_code}): {res.text}")
+
+
+def main():
+    ticker = "SOXL"
+    raw = yf.download(ticker, period="6m", interval="1d", auto_adjust=True, progress=False)
+    if isinstance(raw.columns, pd.MultiIndex):
+        raw.columns = raw.columns.get_level_values(0)
+
+    df = add_indicators(raw)
+    df = score_row(df, buy_threshold=65, sell_threshold=60)
+
+    latest = df.iloc[-1]
+    date_str = df.index[-1].strftime("%Y-%m-%d")
+
+    action, detail = evaluate_action(latest, date_str, POSITION_STATE, total_budget=10000.0)
+    print(f"[{date_str}] {ticker} -> {action}: {detail}")
+    send_discord_alert(DISCORD_WEBHOOK, ticker, latest, date_str, action, detail, POSITION_STATE)
+
+
+if __name__ == "__main__":
+    main()
