@@ -1,11 +1,11 @@
 """SOXL 3분할 스윙 전략 백테스트.
 
 사용 예:
-    python backtest.py                       # 수정판, 다음날 시가 체결
-    python backtest.py --compare             # 원본(잔량 기준 매도) vs 수정판 vs 단순보유
-    python backtest.py --exec close          # 종가 체결 가정 (낙관적)
-    python backtest.py --start 2020-01-01 --plot result.png --trades-csv trades.csv
-    python backtest.py --csv soxl.csv        # 로컬 CSV (Date,Open,High,Low,Close)
+    python soxl_swing_backtest.py                       # 수정판, 다음날 시가 체결
+    python soxl_swing_backtest.py --compare             # 원본(잔량 기준 매도) vs 수정판 vs 단순보유
+    python soxl_swing_backtest.py --exec close          # 종가 체결 가정 (낙관적)
+    python soxl_swing_backtest.py --start 2020-01-01 --plot result.png --trades-csv trades.csv
+    python soxl_swing_backtest.py --csv soxl.csv        # 로컬 CSV (Date,Open,High,Low,Close)
 
 체결 모델:
     - next_open: t일 종가로 신호 판단 → t+1일 시가에 체결 (기본, 현실적)
