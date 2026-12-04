@@ -286,12 +286,20 @@ def send_discord_alert(webhook: str, ticker: str, row: pd.Series, date_str: str,
 
 def main():
     ticker = "SOXL"
-    raw = yf.download(ticker, period="6m", interval="1d", auto_adjust=True, progress=False)
+    raw = yf.download(ticker, period="6mo", interval="1d", auto_adjust=True, progress=False)
+    if raw is None or raw.empty:
+        print(f"[{ticker}] 일봉 데이터를 불러오지 못했습니다.")
+        return
+
     if isinstance(raw.columns, pd.MultiIndex):
         raw.columns = raw.columns.get_level_values(0)
 
     df = add_indicators(raw)
     df = score_row(df, buy_threshold=65, sell_threshold=60)
+
+    if df.empty:
+        print(f"[{ticker}] 지표 계산 후 유효한 데이터가 없습니다.")
+        return
 
     latest = df.iloc[-1]
     date_str = df.index[-1].strftime("%Y-%m-%d")
@@ -299,7 +307,6 @@ def main():
     action, detail = evaluate_action(latest, date_str, POSITION_STATE, total_budget=10000.0)
     print(f"[{date_str}] {ticker} -> {action}: {detail}")
     send_discord_alert(DISCORD_WEBHOOK, ticker, latest, date_str, action, detail, POSITION_STATE)
-
 
 if __name__ == "__main__":
     main()
