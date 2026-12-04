@@ -9,7 +9,7 @@
   - apply_order(): 체결가를 받아 상태를 갱신하고 체결 결과(Fill)를 반환
 
 실행:   python soxl_swing_bot.py      (미국 장 마감 후 실행)
-백테스트: python backtest.py          (이 파일의 전략 로직을 import해서 사용)
+백테스트: python soxl_swing_backtest.py  (이 파일의 전략 로직을 import해서 사용)
 """
 from __future__ import annotations
 
