@@ -1,9 +1,7 @@
 {
-  "timestamp": "2026-12-05T07:58:11.597271",
+  "timestamp": "2026-12-05T08:05:48.554959",
   "total_score": 5,
-  "degraded_signals": [
-    "Market Breadth"
-  ],
+  "degraded_signals": [],
   "signals": [
     {
       "name": "Yield Curve Inversion",
@@ -15,9 +13,9 @@
     {
       "name": "Market Breadth",
       "score": 0,
-      "detail": "Market Breadth data sync error (ValueError: yfinance returned only incomplete rows (all NaN))",
+      "detail": "Market breadth stable (+0) | Market balance maintained (RSP/SPY ratio +2.7%) (+0)",
       "group": "confirm",
-      "data_ok": false
+      "data_ok": true
     },
     {
       "name": "Credit Spread",
