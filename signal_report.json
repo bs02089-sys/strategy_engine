@@ -1,5 +1,5 @@
 {
-  "timestamp": "2026-12-04T11:26:58.450054",
+  "timestamp": "2026-12-05T04:05:23.166165",
   "total_score": 5,
   "degraded_signals": [
     "Valuation Overheat"
@@ -15,14 +15,14 @@
     {
       "name": "Market Breadth",
       "score": 0,
-      "detail": "Market breadth stable (+0) | Market balance maintained (RSP/SPY ratio +0.6%) (+0)",
+      "detail": "Market breadth stable (+0) | Market balance maintained (RSP/SPY ratio +2.7%) (+0)",
       "group": "confirm",
       "data_ok": true
     },
     {
       "name": "Credit Spread",
       "score": 0,
-      "detail": "HY stable (3.48%) | IG stable (0.94%)",
+      "detail": "HY stable (3.48%) | IG stable (0.93%)",
       "group": "confirm",
       "data_ok": true
     },
@@ -36,21 +36,21 @@
     {
       "name": "Valuation Overheat",
       "score": 2,
-      "detail": "🚫 실시간 CAPE 조회 실패 (requests: 요청 실패 (ConnectionError) / 브라우저: scrapling 미설치 (우회 생략)) → 13일 전 캐시로 대체 | CAPE 36.44 (Critical) (cached) (+2) | ⚠️ 캐시 신선도 초과 (13일 > 기준 7일) — 값이 낡아 판정 근거로 쓸 수 없음 (판정 불가로 집계)",
+      "detail": "🚫 실시간 CAPE 조회 실패 (requests: 요청 실패 (ConnectionError) / 브라우저: scrapling 미설치 (우회 생략)) → 14일 전 캐시로 대체 | CAPE 36.44 (Critical) (cached) (+2) | ⚠️ 캐시 신선도 초과 (14일 > 기준 7일) — 값이 낡아 판정 근거로 쓸 수 없음 (판정 불가로 집계)",
       "group": "leading",
       "data_ok": false
     },
     {
       "name": "Leading Indicators",
       "score": 0,
-      "detail": "경제활동 확장 (동행지수 YoY +1.9%) (+0) | Sahm Rule normal (0.00%p) (+0)",
+      "detail": "경제활동 확장 (동행지수 YoY +2.1%) (+0) | Sahm Rule normal (-0.03%p) (+0)",
       "group": "confirm",
       "data_ok": true
     },
     {
       "name": "Momentum Strategy",
       "score": 1,
-      "detail": "SPX momentum healthy (8.5%) (+0) | Defensive sectors outperform growth (+2.9% gap) (+1)",
+      "detail": "SPX momentum healthy (7.2%) (+0) | Defensive sectors outperform growth (+5.5% gap) (+1)",
       "group": "confirm",
       "data_ok": true
     }
