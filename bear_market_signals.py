@@ -41,6 +41,7 @@ import math
 import os
 import re
 import sys
+import time
 import tempfile
 import warnings
 from dataclasses import dataclass, field
@@ -152,30 +153,64 @@ def fred_series(series_id: str, lookback_days: int = 365 * 5) -> pd.Series:
     return df.dropna().set_index("date")[series_id].astype(float)
 
 
-def download_closes(symbols: list[str], period: str) -> pd.DataFrame:
-    """yfinance 종가 다운로드. 심볼 공통 '완성' 행만 반환한다.
-
-    미확정(NaN) 당일 행이 .iloc[-1] 에 잡혀 '정상(+0)'으로 위장되는 것을 막는다.
-    """
-    raw = yf.download(symbols, period=period, progress=False)
+def _close_frame(raw: Optional[pd.DataFrame]) -> pd.DataFrame:
+    """yf.download 결과에서 종가 DataFrame 만 추출 (없으면 빈 DataFrame)."""
     if raw is None or raw.empty:
-        raise ValueError("yfinance returned no data")
-
+        return pd.DataFrame()
     if isinstance(raw.columns, pd.MultiIndex):
         data = raw["Close"] if "Close" in raw.columns.levels[0] else raw
     else:
         data = raw
-    if isinstance(data, pd.Series):
-        data = data.to_frame()
+    return data.to_frame() if isinstance(data, pd.Series) else data
 
-    missing = [s for s in symbols if s not in data.columns]
-    if missing:
-        raise KeyError(f"Missing symbols: {missing}")
 
+def _empty_symbols(data: pd.DataFrame, symbols: list[str]) -> list[str]:
+    """데이터가 전혀 없는(컬럼 없음 또는 전 행 NaN) 심볼 목록."""
+    return [s for s in symbols if s not in data.columns or not data[s].notna().any()]
+
+
+def download_closes_raw(symbols: list[str], period: str, retries: int = 3) -> pd.DataFrame:
+    """yfinance 종가 다운로드 (행 제거 없음). 비어 있는 심볼이 있으면 재시도한다.
+
+    러너(Actions)에서는 특정 심볼(예: ^NYA)만 일시적으로 비어 오는 일이 있어 재시도로 흡수한다.
+    """
+    data = pd.DataFrame()
+    last_exc: Optional[Exception] = None
+    for attempt in range(1, retries + 1):
+        try:
+            data = _close_frame(yf.download(symbols, period=period, progress=False))
+        except Exception as exc:
+            last_exc = exc
+            data = pd.DataFrame()
+        if not data.empty and not _empty_symbols(data, symbols):
+            return data
+        if attempt < retries:
+            time.sleep(2 * attempt)
+    if data.empty and last_exc is not None:
+        raise last_exc
+    return data
+
+
+def complete_rows(data: pd.DataFrame, symbols: list[str]) -> pd.DataFrame:
+    """지정 심볼 공통 '완성' 행만 반환한다.
+
+    미확정(NaN) 당일 행이 .iloc[-1] 에 잡혀 '정상(+0)'으로 위장되는 것을 막는다.
+    실패하면 *어느 심볼이* 비었는지 사유에 남긴다.
+    """
+    if data.empty:
+        raise ValueError("yfinance returned no data")
+    empty = _empty_symbols(data, symbols)
+    if empty:
+        raise ValueError(f"yfinance 데이터 없음: {', '.join(empty)}")
     cleaned = data[list(symbols)].dropna()
     if cleaned.empty:
-        raise ValueError("yfinance returned only incomplete rows (all NaN)")
+        raise ValueError(f"yfinance 공통 거래일 없음: {', '.join(symbols)}")
     return cleaned
+
+
+def download_closes(symbols: list[str], period: str) -> pd.DataFrame:
+    """다운로드 + 공통 완성 행 필터 (모든 심볼이 필요한 신호용)."""
+    return complete_rows(download_closes_raw(symbols, period), symbols)
 
 
 # ─────────────────────────────────────────────
@@ -244,32 +279,40 @@ def signal_yield_curve(b: SignalBuilder) -> None:
 
 @signal("Market Breadth", "confirm", "Market Breadth")
 def signal_market_breadth(b: SignalBuilder) -> None:
-    """① SPY 는 버티는데 ^NYA 가 무너지는 괴리, ② RSP/SPY 상대강도 20일 변화(집중도 리스크)."""
-    symbols = ["SPY", "^NYA", "RSP"]
-    data = download_closes(symbols, "1y")
-    spy, nya, rsp = data["SPY"], data["^NYA"], data["RSP"]
+    """① SPY 는 버티는데 ^NYA 가 무너지는 괴리, ② RSP/SPY 상대강도 20일 변화(집중도 리스크).
 
-    spy_dd = spy.iloc[-1] / spy.max() - 1
-    nya_dd = nya.iloc[-1] / nya.max() - 1
-    require_finite(spy_dd, nya_dd)
+    두 하위신호는 서로 다른 심볼 쌍을 쓰므로 독립적으로 판정한다 — 한 심볼(^NYA 등)이 비어도
+    다른 하위신호는 살리고, 실패한 쪽만 '판정 불가'로 표시한다.
+    """
+    raw = download_closes_raw(["SPY", "^NYA", "RSP"], "1y")
 
-    if spy_dd > TH.breadth_spy_dd and nya_dd < TH.breadth_nya_dd:
-        b.add(1, "Market breadth crack detected")
-    else:
-        b.add(0, "Market breadth stable")
+    try:
+        pair = complete_rows(raw, ["SPY", "^NYA"])
+        spy, nya = pair["SPY"], pair["^NYA"]
+        spy_dd = spy.iloc[-1] / spy.max() - 1
+        nya_dd = nya.iloc[-1] / nya.max() - 1
+        require_finite(spy_dd, nya_dd)
+        if spy_dd > TH.breadth_spy_dd and nya_dd < TH.breadth_nya_dd:
+            b.add(1, "Market breadth crack detected")
+        else:
+            b.add(0, "Market breadth stable")
+    except Exception as exc:
+        b.degrade(f"SPY/^NYA 괴리 판정 불가 ({exc}) (+0)")
 
-    if len(data) < 21:
-        raise ValueError("Insufficient history for RSP/SPY ratio")
-    ratio_now = rsp.iloc[-1] / spy.iloc[-1]
-    ratio_before = rsp.iloc[-20] / spy.iloc[-20]
-    ratio_chg = (ratio_now / ratio_before - 1) * 100
-
-    if not math.isfinite(ratio_chg):
-        b.degrade("RSP/SPY 데이터 결측 — 이 하위신호 판정 불가 (+0)")
-    elif ratio_chg < TH.breadth_ratio_drop_pct:
-        b.add(1, f"Concentration risk high (RSP/SPY ratio {ratio_chg:.1f}%)")
-    else:
-        b.add(0, f"Market balance maintained (RSP/SPY ratio {ratio_chg:+.1f}%)")
+    try:
+        pair = complete_rows(raw, ["SPY", "RSP"])
+        if len(pair) < 21:
+            raise ValueError("Insufficient history for RSP/SPY ratio")
+        ratio_now = pair["RSP"].iloc[-1] / pair["SPY"].iloc[-1]
+        ratio_before = pair["RSP"].iloc[-20] / pair["SPY"].iloc[-20]
+        ratio_chg = (ratio_now / ratio_before - 1) * 100
+        require_finite(ratio_chg)
+        if ratio_chg < TH.breadth_ratio_drop_pct:
+            b.add(1, f"Concentration risk high (RSP/SPY ratio {ratio_chg:.1f}%)")
+        else:
+            b.add(0, f"Market balance maintained (RSP/SPY ratio {ratio_chg:+.1f}%)")
+    except Exception as exc:
+        b.degrade(f"RSP/SPY 상대강도 판정 불가 ({exc}) (+0)")
 
 
 def _spread_points(series: pd.Series, label: str, warn: float, widen_warn: float,
