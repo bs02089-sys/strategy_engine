@@ -5,9 +5,15 @@ on:
     - cron: "0 23 * * 1-5"
   workflow_dispatch:
 
+# 수동 실행과 스케줄이 겹쳐 상태 파일 push 가 충돌하는 것을 방지
+concurrency:
+  group: bear-market-signals
+  cancel-in-progress: false
+
 jobs:
   run-signals:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     permissions:
       contents: write
     env:
@@ -28,15 +34,29 @@ jobs:
           echo "::warning::원격 동기화 실패 — 체크아웃(최신 커밋) 상태로 계속 진행합니다"
       - name: Set up Python
         uses: actions/setup-python@v5
-        with: {python-version: '3.14'}
+        with:
+          python-version: '3.14'
+          cache: pip
       - run: pip install -r requirements.txt
+
+      - name: Install CAPE fallback dependencies (optional)
+        # multpl.com 은 Cloudflare 때문에 requests 로 막힐 수 있다. 실패해도 본 실행은 계속한다 —
+        # 설치 실패 사유는 리포트의 CAPE detail('scrapling 미설치' 등)에 그대로 남는다.
+        # xlrd/openpyxl: Yale 엑셀 경로용 (requirements.txt 에 넣었다면 이 줄은 생략 가능)
+        continue-on-error: true
+        run: |
+          pip install xlrd openpyxl
+          pip install "scrapling[fetchers]"
+          python -m patchright install --with-deps chromium
 
       - name: Run Market Signals
         # tee: Actions 로그에도 표시 + bear_log.txt 저장 (로그 표시 실패 방지)
+        env:
+          CAPE_USE_BROWSER: "1"   # 러너에서는 브라우저 우회 경로를 마지막 폴백으로 사용
         run: |
           set -o pipefail
           python bear_market_signals.py 2>&1 | tee bear_log.txt
-        
+
       - name: Sync and Notify
         if: always()
         run: |
@@ -62,18 +82,49 @@ jobs:
             sleep 3
           done
           $ok || { echo "::error::signals 상태 push 3회 실패 — 이번 회차 상태가 저장되지 않았습니다"; exit 1; }
-          
+
       - name: Send Discord notification
         if: always()
         uses: actions/github-script@v7
         with:
           script: |
             const fs = require('fs');
-            const logData = fs.existsSync('bear_log.txt') ? fs.readFileSync('bear_log.txt', 'utf8') : "No logs generated.";
-            const target = 'Summary Report';
-            const msg = logData.includes(target) ? target + logData.split(target)[1] : logData;
-            await fetch(process.env.DISCORD_WEBHOOK, {
+            const webhook = process.env.DISCORD_WEBHOOK;
+            if (!webhook) {
+              core.warning('DISCORD_WEBHOOK 이 비어 있어 알림을 건너뜁니다');
+              return;
+            }
+
+            const logData = fs.existsSync('bear_log.txt') ? fs.readFileSync('bear_log.txt', 'utf8') : 'No logs generated.';
+            const start = logData.indexOf('Summary Report');
+            const msg = start >= 0 ? logData.slice(start) : logData;
+
+            // Discord content 한도(2000자)를 넘지 않도록 줄 단위로 나눠 순서대로 전송한다.
+            // (예전처럼 slice(-1800)으로 자르면 Data Error 사유 줄이 길 때 리포트 앞부분이 사라진다)
+            const MAX = 1700;
+            const chunks = [];
+            let cur = '';
+            for (const raw of msg.split('\n')) {
+              const line = raw.slice(0, MAX);
+              if (cur && (cur + line + '\n').length > MAX) {
+                chunks.push(cur);
+                cur = '';
+              }
+              cur += line + '\n';
+            }
+            if (cur.trim()) chunks.push(cur);
+
+            for (let i = 0; i < chunks.length; i++) {
+              const head = i === 0
+                ? `<@${process.env.DISCORD_USER_ID}>\n📊 **Market Signals Report**\n`
+                : `(계속 ${i + 1}/${chunks.length})\n`;
+              const res = await fetch(webhook, {
                 method: 'POST',
                 headers: {'Content-Type': 'application/json'},
-                body: JSON.stringify({content: `<@${process.env.DISCORD_USER_ID}>\n📊 **Market Signals Report**\n\`\`\`\n${msg.slice(-1800)}\n\`\`\``})
-            });
+                body: JSON.stringify({content: head + '```\n' + chunks[i] + '```'})
+              });
+              if (!res.ok) {
+                core.setFailed(`Discord 전송 실패: HTTP ${res.status}`);
+                break;
+              }
+            }
