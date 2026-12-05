@@ -542,6 +542,7 @@ def signal_valuation(b: SignalBuilder) -> None:
     if not math.isfinite(cape):
         b.degrade("CAPE 값 결측 — 판정 불가")
         return
+    cape = round(cape, 2)   # 리포트 가독성 (임계값 비교에는 영향 없음)
 
     tag = " (cached)" if cache_age is not None else ""
     if cape >= TH.cape_critical:
