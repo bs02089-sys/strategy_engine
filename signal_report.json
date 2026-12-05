@@ -1,7 +1,9 @@
 {
-  "timestamp": "2026-12-05T16:55:22.729897",
+  "timestamp": "2026-12-05T07:58:11.597271",
   "total_score": 5,
-  "degraded_signals": [],
+  "degraded_signals": [
+    "Market Breadth"
+  ],
   "signals": [
     {
       "name": "Yield Curve Inversion",
@@ -13,9 +15,9 @@
     {
       "name": "Market Breadth",
       "score": 0,
-      "detail": "Market breadth stable (+0) | Market balance maintained (RSP/SPY ratio +2.7%) (+0)",
+      "detail": "Market Breadth data sync error (ValueError: yfinance returned only incomplete rows (all NaN))",
       "group": "confirm",
-      "data_ok": true
+      "data_ok": false
     },
     {
       "name": "Credit Spread",
@@ -34,7 +36,7 @@
     {
       "name": "Valuation Overheat",
       "score": 2,
-      "detail": "🚫 앞선 조회 실패 (requests: 요청 실패 (ConnectionError)) → Shiller 경로로 조회 성공 | CAPE 38.33139198048194 (Critical) (+2)",
+      "detail": "🚫 앞선 조회 실패 (requests: 요청 실패 (ConnectionError)) → Shiller 경로로 조회 성공 | CAPE 38.33 (Critical) (+2)",
       "group": "leading",
       "data_ok": true
     },
