@@ -733,7 +733,7 @@ def assess_regime(results: list[SignalResult]) -> Regime:
 
 
 def print_report(results: list[SignalResult], verbose: bool = False) -> None:
-    line = "=" * 72
+    line = "===="   # 모바일 Discord 에서 줄바꿈되지 않도록 짧은 구분선
     now = datetime.datetime.now()
     print(f"\n{line}\n Summary Report: Bear Market Early Warning System\n Generated: {now:%Y-%m-%d %H:%M:%S}\n{line}")
 
