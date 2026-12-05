@@ -3,6 +3,8 @@
 사용 예:
     python soxl_swing_backtest.py                       # 수정판, 다음날 시가 체결
     python soxl_swing_backtest.py --compare             # 원본(잔량 기준 매도) vs 수정판 vs 단순보유
+    python soxl_swing_backtest.py --no-stop             # 손절 로직 전체 제거
+    python soxl_swing_backtest.py --compare-stop        # 손절 O vs 손절 X vs 단순보유
     python soxl_swing_backtest.py --exec close          # 종가 체결 가정 (낙관적)
     python soxl_swing_backtest.py --start 2020-01-01 --plot result.png --trades-csv trades.csv
     python soxl_swing_backtest.py --csv soxl.csv        # 로컬 CSV (Date,Open,High,Low,Close)
@@ -53,6 +55,8 @@ class Result:
     fills: pd.DataFrame
     cycles: pd.DataFrame
     open_shares: float
+    open_avg: float = 0.0  # 종료 시점 미청산 포지션 평단
+    last_close: float = 0.0
 
 
 def run_backtest(raw: pd.DataFrame, cfg: Config, exec_mode: str = "next_open",
@@ -117,6 +121,8 @@ def run_backtest(raw: pd.DataFrame, cfg: Config, exec_mode: str = "next_open",
         fills=pd.DataFrame(fills),
         cycles=pd.DataFrame(cycles),
         open_shares=state.shares,
+        open_avg=state.avg_entry,
+        last_close=float(df['Close'].iloc[-1]),
     )
 
 
@@ -151,6 +157,8 @@ def summarize(r: Result, budget: float) -> dict:
         "매도": int(fl["label"].str.startswith("SELL").sum()) if len(fl) else 0,
         "손절": int((fl["label"] == "STOP_LOSS").sum()) if len(fl) else 0,
         "종료시 잔여주": round(r.open_shares, 4),
+        "미청산 평가손익%(평단대비)": round((r.last_close / r.open_avg - 1) * 100, 1) if r.open_shares > 0 else None,
+        "미청산 평가금액$": round(r.open_shares * r.last_close, 1) if r.open_shares > 0 else None,
     }
 
 
@@ -187,17 +195,22 @@ def main() -> None:
     p.add_argument("--exec", dest="exec_mode", choices=["next_open", "close"], default="next_open")
     p.add_argument("--fee", type=float, default=0.0005, help="편도 수수료+슬리피지 비율")
     p.add_argument("--compare", action="store_true", help="원본 매도방식 vs 수정판 vs 단순보유")
+    p.add_argument("--no-stop", action="store_true", help="손절 로직 전체 제거 (매도 신호로만 청산)")
+    p.add_argument("--compare-stop", action="store_true", help="손절 O vs 손절 X 비교")
     p.add_argument("--integer", action="store_true", help="정수 주식만 거래")
     p.add_argument("--plot", default=None, help="그래프 저장 경로 (png)")
     p.add_argument("--trades-csv", default=None, help="체결 내역 저장 경로")
     args = p.parse_args()
 
     raw = load_prices(args.ticker, args.start, args.end, args.csv)
-    base = Config(fractional=not args.integer)
+    base = Config(fractional=not args.integer, use_stop_loss=not args.no_stop)
 
-    runs = [("수정판(초기수량 기준 매도)", base)]
+    runs = [(f"수정판({'손절 X' if args.no_stop else '손절 O'})", base)]
     if args.compare:
         runs.insert(0, ("원본(잔량 기준 매도)", replace(base, sell_basis="remaining", boll_ddof=1)))
+    if args.compare_stop:
+        runs = [("수정판(손절 O)", replace(base, use_stop_loss=True)),
+                ("수정판(손절 X)", replace(base, use_stop_loss=False))]
 
     results = [run_backtest(raw, c, args.exec_mode, args.fee, name) for name, c in runs]
     results.append(buy_and_hold(raw, base, results[0].equity.index))
