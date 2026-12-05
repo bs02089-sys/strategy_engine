@@ -1,5 +1,5 @@
 {
-  "timestamp": "2026-12-05T16:40:26.664390",
+  "timestamp": "2026-12-05T16:51:34.996577",
   "total_score": 5,
   "degraded_signals": [
     "Valuation Overheat"
@@ -36,7 +36,7 @@
     {
       "name": "Valuation Overheat",
       "score": 2,
-      "detail": "🚫 실시간 CAPE 조회 실패 (requests: 요청 실패 (ConnectionError) / Yale: Yale 엑셀 조회 실패 (ImportError) / 브라우저: 브라우저 실패 (TargetClosedError)) → 14일 전 캐시로 대체 | CAPE 36.44 (Critical) (cached) (+2) | ⚠️ 캐시 신선도 초과 (14일 > 기준 7일) — 값이 낡아 판정 근거로 쓸 수 없음 (판정 불가로 집계)",
+      "detail": "🚫 실시간 CAPE 조회 실패 (requests: 요청 실패 (ConnectionError) / Shiller: Shiller CAPE 값 이상 (0.009587913269336085)) → 14일 전 캐시로 대체 | CAPE 36.44 (Critical) (cached) (+2) | ⚠️ 캐시 신선도 초과 (14일 > 기준 7일) — 값이 낡아 판정 근거로 쓸 수 없음 (판정 불가로 집계)",
       "group": "leading",
       "data_ok": false
     },

@@ -18,7 +18,7 @@ Signals (각 0~2점, 합계 0~14):
 Data Sources:
   - FRED      : fredgraph.csv 직접 다운로드
   - yfinance  : SPY, RSP, ^NYA, 섹터 ETF
-  - CAPE      : requests(multpl.com) → Yale 엑셀(최신성 검증) → 브라우저 우회(선택) → 캐시
+  - CAPE      : requests(multpl.com) → shillerdata.com 엑셀(최신성 검증) → 브라우저 우회(선택) → 캐시
                 어느 단계에서 왜 실패했는지가 리포트 detail 에 남는다.
 
 Dependencies:
@@ -80,7 +80,7 @@ class Thresholds:
     cape_warning: float = 28.0
     cape_sane_range: tuple[float, float] = (5.0, 100.0)
     cape_cache_max_age_days: int = 7
-    yale_max_age_days: int = 100          # 월간 데이터 + 발표 지연
+    shiller_max_age_days: int = 100       # 월간 데이터 + 발표 지연
     # Credit spread (%)
     hy_warn: float = 6.0
     hy_caution: float = 4.5
@@ -322,13 +322,18 @@ def signal_fed_cycle(b: SignalBuilder) -> None:
 
 
 # ─────────────────────────────────────────────
-# Signal 5: CAPE (requests → Yale → browser → cache)
+# Signal 5: CAPE (requests → shillerdata.com → browser → cache)
 # ─────────────────────────────────────────────
 # multpl.com 은 200 이라고 성공이 아니다 — Cloudflare 챌린지 페이지가 200 으로 오기도 하므로
 # 값을 파싱하기 전에 차단 여부를 먼저 판정한다. 폴백 사유는 리포트에 그대로 남긴다.
 
 CAPE_URL = "https://www.multpl.com/shiller-pe/table/by-month"
-SHILLER_XLS_URL = "http://www.econ.yale.edu/~shiller/data/ie_data.xls"
+SHILLER_PAGE_URL = "https://shillerdata.com/"
+# 엑셀 링크에는 갱신마다 바뀌는 버전 식별자가 붙어 있어 페이지에서 읽어야 한다
+# (Yale 의 ie_data.xls 는 2023-09 에서 멈춘 낡은 사본이라 쓰지 않는다)
+SHILLER_FILE_PATTERN = re.compile(r'href="((?:https?:)?//[^"]+/ie_data\.xls[^"]*)"')
+WORKBOOK_SIGNATURES = (b"PK\x03\x04", b"\xd0\xcf\x11\xe0")   # .xlsx(zip) / .xls(OLE2)
+CAPE_COLUMN_FALLBACK = 12                                       # 'Data' 시트의 CAPE 열 위치
 BLOCKED_STATUS_CODES = frozenset({401, 403, 407, 429, 444, 500, 502, 503, 504})
 CHALLENGE_MARKERS = (
     "cType: '",
@@ -382,43 +387,80 @@ def fetch_cape_via_requests() -> CapeFetch:
     return _parse_page(resp.status_code, resp.text)
 
 
-def fetch_cape_via_shiller_xls() -> CapeFetch:
-    """Yale Shiller 엑셀의 최신 CAPE. 마지막 관측일이 오래됐으면 실패 처리한다.
+def _read_workbook(content: bytes) -> pd.DataFrame:
+    """엑셀 바이트를 'Data' 시트 DataFrame 으로 읽는다. 에러 페이지(HTML)를 파일로 오인하지 않는다."""
+    if not content.startswith(WORKBOOK_SIGNATURES):
+        raise ValueError("엑셀 파일이 아님 (에러 페이지 의심)")
+    try:
+        return pd.read_excel(BytesIO(content), sheet_name="Data", header=None)
+    except ImportError:   # xlrd/openpyxl 없으면 calamine(financetoolkit 설치 시 함께 깔림)으로 재시도
+        return pd.read_excel(BytesIO(content), sheet_name="Data", header=None, engine="calamine")
 
-    (이 파일은 2023-10 이후 갱신이 멈춘 것으로 보인다 — 낡은 값을 '성공'으로 쓰지 않기 위함)
+
+def _latest_cape_from_sheet(raw: pd.DataFrame) -> tuple[float, datetime.date, str]:
+    """시트에서 가장 최근 (CAPE 값, 관측월 1일, 읽은 열 설명)을 뽑는다.
+
+    표준 레이아웃('Date' 헤더가 8번째 행)이면 CAPE_COLUMN_FALLBACK 열을 우선 쓴다 —
+    헤더 이름 'CAPE' 검색은 새 파일에서 다른 지표 열(수익률 등)에 먼저 걸려 오독한 적이 있다.
+    레이아웃이 다를 때만 헤더 검색으로 내려간다.
     """
-    try:
-        resp = requests.get(SHILLER_XLS_URL, headers=HTTP_HEADERS, timeout=30)
-        resp.raise_for_status()
-        raw = pd.read_excel(BytesIO(resp.content), sheet_name="Data", header=None)
-    except Exception as exc:
-        return None, f"Yale 엑셀 조회 실패 ({type(exc).__name__})"
-
-    try:
-        hdr_row, hdr_col = next(
-            (r, c)
-            for r in range(min(15, len(raw)))
-            for c in range(raw.shape[1])
-            if str(raw.iat[r, c]).strip() == "CAPE"
+    standard = (
+        len(raw) > 8
+        and raw.shape[1] > CAPE_COLUMN_FALLBACK
+        and str(raw.iat[7, 0]).strip() == "Date"
+    )
+    if standard:
+        hdr_row, hdr_col = 7, CAPE_COLUMN_FALLBACK
+    else:
+        located = next(
+            ((r, c) for r in range(min(15, len(raw))) for c in range(raw.shape[1])
+             if str(raw.iat[r, c]).strip() == "CAPE"),
+            None,
         )
-    except StopIteration:
-        return None, "Yale 엑셀에서 CAPE 컬럼 못 찾음 (파일 구조 변경 의심)"
+        if located is None:
+            raise ValueError("CAPE 컬럼 못 찾음 (파일 구조 변경 의심)")
+        hdr_row, hdr_col = located
 
     body = raw.iloc[hdr_row + 1:]
     cape_s = pd.to_numeric(body.iloc[:, hdr_col], errors="coerce")
     date_s = pd.to_numeric(body.iloc[:, 0], errors="coerce")   # 2023.1 = 2023년 10월
     valid = cape_s.notna() & date_s.notna()
     if not valid.any():
-        return None, "Yale 엑셀 CAPE 값 없음"
+        raise ValueError("CAPE 값 없음")
 
-    value = float(cape_s[valid].iloc[-1])
     d = float(date_s[valid].iloc[-1])
     year, month = int(d), max(1, min(12, round((d - int(d)) * 100)))
-    age_days = (datetime.date.today() - datetime.date(year, month, 1)).days
-    if age_days > TH.yale_max_age_days:
-        return None, f"Yale 파일이 낡음 (최신 관측 {year}-{month:02d}, {age_days}일 전)"
+    label = f"열{hdr_col} 헤더 {str(raw.iat[hdr_row, hdr_col]).strip()[:20]!r}"
+    return float(cape_s[valid].iloc[-1]), datetime.date(year, month, 1), label
+
+
+def fetch_cape_via_shillerdata() -> CapeFetch:
+    """shillerdata.com 페이지에서 ie_data.xls 링크를 찾아 최신 CAPE 를 읽는다. 낡은 파일은 실패 처리."""
+    try:
+        page = requests.get(SHILLER_PAGE_URL, headers=HTTP_HEADERS, timeout=30)
+        page.raise_for_status()
+    except Exception as exc:
+        return None, f"shillerdata.com 조회 실패 ({type(exc).__name__})"
+
+    link = SHILLER_FILE_PATTERN.search(page.text)
+    if link is None:
+        return None, "shillerdata.com 에서 ie_data.xls 링크 못 찾음 (사이트 개편 의심)"
+    url = link.group(1)
+    if not url.startswith("http"):
+        url = f"https:{url}"
+
+    try:
+        resp = requests.get(url, headers=HTTP_HEADERS, timeout=120)
+        resp.raise_for_status()
+        value, observed, column = _latest_cape_from_sheet(_read_workbook(resp.content))
+    except Exception as exc:
+        return None, f"Shiller 엑셀 처리 실패 ({type(exc).__name__}: {str(exc)[:80]})"
+
+    age_days = (datetime.date.today() - observed).days
+    if age_days > TH.shiller_max_age_days:
+        return None, f"Shiller 파일이 낡음 (최신 관측 {observed:%Y-%m}, {age_days}일 전)"
     if not _in_sane_range(value):
-        return None, f"Yale CAPE 값 이상 ({value})"
+        return None, f"Shiller CAPE 값 이상 ({value:.4g}, {column})"
     return value, None
 
 
@@ -442,7 +484,7 @@ def cape_sources() -> list[tuple[str, Callable[[], CapeFetch]]]:
     """조회 순서. 빠른 경로 먼저, 느린 브라우저는 마지막 (CAPE_USE_BROWSER=0 이면 제외)."""
     sources: list[tuple[str, Callable[[], CapeFetch]]] = [
         ("requests", fetch_cape_via_requests),
-        ("Yale", fetch_cape_via_shiller_xls),
+        ("Shiller", fetch_cape_via_shillerdata),
     ]
     if os.getenv("CAPE_USE_BROWSER", "1") != "0":
         sources.append(("브라우저", fetch_cape_via_browser))
