@@ -17,7 +17,7 @@ BUY_ATR_MULT = 2.0
 SELL_ATR_MULT = 0.5
 # =====================================================================
 
-WEBHOOK_URL = os.getenv("DISCORD_WEBHOOK_URL", "").strip()
+DISCORD_WEBHOOK = os.getenv("DISCORD_WEBHOOK", "").strip()
 
 
 def fetch_daily_atr_14(ticker: str, period: int = 14) -> float:
@@ -89,8 +89,8 @@ def send_price_alert(
     매수_지정가: float,
     매도_지정가: float,
 ) -> bool:
-    if not WEBHOOK_URL:
-        raise ValueError("환경변수 DISCORD_WEBHOOK_URL이 설정되어 있지 않습니다.")
+    if not DISCORD_WEBHOOK:
+        raise ValueError("환경변수 DISCORD_WEBHOOK이 설정되어 있지 않습니다.")
 
     now_str = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M")
     content = (
@@ -100,7 +100,7 @@ def send_price_alert(
         f"• 매도 지정가: **${매도_지정가:,.2f}**"
     )
 
-    resp = requests.post(WEBHOOK_URL, json={"content": content}, timeout=10)
+    resp = requests.post(DISCORD_WEBHOOK, json={"content": content}, timeout=10)
     resp.raise_for_status()
     return True
 
