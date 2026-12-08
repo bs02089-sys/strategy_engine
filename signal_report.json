@@ -1,5 +1,5 @@
 {
-  "timestamp": "2026-12-05T08:15:32.848485",
+  "timestamp": "2026-12-08T08:02:07.662768",
   "total_score": 5,
   "degraded_signals": [],
   "signals": [
@@ -13,14 +13,14 @@
     {
       "name": "Market Breadth",
       "score": 0,
-      "detail": "Market breadth stable (+0) | Market balance maintained (RSP/SPY ratio +2.7%) (+0)",
+      "detail": "Market breadth stable (+0) | Market balance maintained (RSP/SPY ratio +2.9%) (+0)",
       "group": "confirm",
       "data_ok": true
     },
     {
       "name": "Credit Spread",
       "score": 0,
-      "detail": "HY stable (3.48%) (+0) | IG stable (0.93%) (+0)",
+      "detail": "HY stable (3.55%) (+0) | IG stable (0.94%) (+0)",
       "group": "confirm",
       "data_ok": true
     },
@@ -48,7 +48,7 @@
     {
       "name": "Momentum Strategy",
       "score": 1,
-      "detail": "SPX momentum healthy (7.2%) (+0) | Defensive sectors outperform growth (+5.5% gap) (+1)",
+      "detail": "SPX momentum healthy (5.4%) (+0) | Defensive sectors outperform growth (+2.9% gap) (+1)",
       "group": "confirm",
       "data_ok": true
     }
