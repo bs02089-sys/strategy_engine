@@ -16,6 +16,8 @@ SOXL/TQQQ 롤링 시그마 기반 매수·매도 목표가 알림
 
 import argparse
 import os
+from pathlib import Path
+from urllib import error, request
 import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta
