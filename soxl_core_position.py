@@ -1,9 +1,11 @@
 import json
 import math
 import os
-from datetime import datetime
+from datetime import datetime, time
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
+import pandas as pd
 import requests
 import yfinance as yf
 from dotenv import load_dotenv
@@ -75,10 +77,6 @@ def save_state(state: dict, path: Path = STATE_FILE) -> None:
 
 
 def sync_state_from_json(state: dict) -> tuple[dict, str]:
-    """
-    사용자가 soxl_portfolio_state.json에서 수정한 값을 감지해
-    매수/매도 체결 시 baseline_b와 operating_cash_c를 자동 갱신합니다.
-    """
     snap = state["last_snapshot"]
     prev_b = snap["baseline_b"]
     prev_n = snap["shares_n"]
@@ -142,21 +140,59 @@ def sync_state_from_json(state: dict) -> tuple[dict, str]:
     return state, note
 
 
-def fetch_daily_market_data(ticker: str, period: int = 14) -> tuple[float, float]:
-    df = yf.download(
-        ticker.upper(),
-        period="3mo",
+def _latest_completed_us_trade_date() -> datetime.date:
+    """
+    미국 동부시간(America/New_York) 기준 정규장 마감(16:00 ET) 이전이면
+    당일 일봉이 아직 완성되지 않은 것으로 보고 전일 날짜를 상한으로 둡니다.
+    """
+    ny_now = datetime.now(ZoneInfo("America/New_York"))
+    today = ny_now.date()
+    if ny_now.time() < time(16, 0):
+        return today - pd.Timedelta(days=1)
+    return today
+
+
+def fetch_daily_market_data(ticker: str, period: int = 14) -> tuple[float, float, str]:
+    """
+    정렬 및 중복 제거를 거쳐 가장 최근 확정된 일봉 종가, 14일 ATR, 기준일(YYYY-MM-DD)을 반환합니다.
+    """
+    ticker_obj = yf.Ticker(ticker.upper())
+    df = ticker_obj.history(
+        period="6mo",
         interval="1d",
         auto_adjust=True,
-        progress=False,
+        actions=False,
     )
+
+    if df is None or df.empty:
+        df = yf.download(
+            ticker.upper(),
+            period="6mo",
+            interval="1d",
+            auto_adjust=True,
+            progress=False,
+            threads=False,
+        )
+
     if df is None or df.empty:
         raise RuntimeError(f"[{ticker.upper()}] 일봉 데이터를 불러오지 못했습니다.")
 
     if hasattr(df.columns, "nlevels") and df.columns.nlevels > 1:
         df.columns = df.columns.get_level_values(0)
 
-    df = df.dropna(subset=["High", "Low", "Close"])
+    df = df.dropna(subset=["High", "Low", "Close"]).copy()
+    idx = pd.to_datetime(df.index)
+    if getattr(idx, "tz", None) is not None:
+        idx = idx.tz_convert("America/New_York").tz_localize(None)
+    df.index = idx
+
+    df = df.sort_index()
+    df = df[~df.index.duplicated(keep="last")]
+
+    max_date = _latest_completed_us_trade_date()
+    df = df[df.index.date <= max_date]
+    df = df[(df["High"] > 0) & (df["Low"] > 0) & (df["Close"] > 0)]
+
     if len(df) < period + 1:
         raise ValueError(f"ATR 계산에 필요한 일봉 데이터가 부족합니다. (현재 {len(df)}일)")
 
@@ -177,7 +213,9 @@ def fetch_daily_market_data(ticker: str, period: int = 14) -> tuple[float, float
     for tr in trs[period:]:
         atr = (atr * (period - 1) + tr) / float(period)
 
-    return round(closes[-1], 4), round(atr, 4)
+    last_close = closes[-1]
+    last_date_str = df.index[-1].strftime("%Y-%m-%d")
+    return round(last_close, 4), round(atr, 4), last_date_str
 
 
 def calc_position_trading_plan(
@@ -237,13 +275,13 @@ def calc_position_trading_plan(
     }
 
 
-def send_trading_alert(ticker: str, plan: dict[str, float], state_note: str) -> bool:
+def send_trading_alert(ticker: str, plan: dict[str, float], state_note: str, bar_date: str) -> bool:
     if not WEBHOOK_URL:
         raise ValueError("환경변수 DISCORD_WEBHOOK이 설정되어 있지 않습니다.")
 
     now_str = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M")
     content = (
-        f"**{ticker.upper()}** ({now_str} · 종가: **${plan['price']:,.2f}** | ATR14: **${plan['atr_14']:,.2f}** / {plan['atr_pct']:.2f}%)\n"
+        f"**{ticker.upper()}** ({now_str} · 종가({bar_date}): **${plan['price']:,.2f}** | ATR14: **${plan['atr_14']:,.2f}** / {plan['atr_pct']:.2f}%)\n"
         f"• 균형가격(E): **${plan['equilibrium_e']:,.2f}** (B: ${plan['baseline_b']:,.2f} / 누적 수량: {plan['shares_n']:g}주)\n"
         f"• **매수 지정가:** **${plan['buy_limit']:,.2f}** → 주문 수량: **{plan['buy_qty']}주** (예산: ${plan['buy_budget']:,.2f}, BM: {plan['buy_factor_bm']:.2f})\n"
         f"• **매도 지정가:** **${plan['sell_limit']:,.2f}** → 주문 수량: **{plan['sell_qty']}주** (목표 T: ${plan['target_trade_t']:,.2f})\n"
@@ -260,7 +298,7 @@ if __name__ == "__main__":
     state = load_state()
     state, state_note = sync_state_from_json(state)
 
-    last_close, atr_14 = fetch_daily_market_data(ticker=TICKER, period=ATR_PERIOD)
+    last_close, atr_14, bar_date = fetch_daily_market_data(ticker=TICKER, period=ATR_PERIOD)
     plan = calc_position_trading_plan(
         baseline_b=state["baseline_b"],
         shares_n=state["shares_n"],
@@ -273,10 +311,10 @@ if __name__ == "__main__":
     )
 
     print(
-        f"[{state_note}] B: ${plan['baseline_b']:,.2f} | 누적 수량: {plan['shares_n']:g} | "
-        f"C: ${plan['operating_cash_c']:,.2f} | E: ${plan['equilibrium_e']:,.2f} | "
-        f"Buy: ${plan['buy_limit']:,.2f} ({plan['buy_qty']}주) | "
+        f"[{state_note}] 기준일: {bar_date} | 종가: ${plan['price']:,.2f} | ATR14: ${plan['atr_14']:,.2f} | "
+        f"B: ${plan['baseline_b']:,.2f} | 누적 수량: {plan['shares_n']:g} | C: ${plan['operating_cash_c']:,.2f} | "
+        f"E: ${plan['equilibrium_e']:,.2f} | Buy: ${plan['buy_limit']:,.2f} ({plan['buy_qty']}주) | "
         f"Sell: ${plan['sell_limit']:,.2f} ({plan['sell_qty']}주)"
     )
 
-    send_trading_alert(ticker=TICKER, plan=plan, state_note=state_note)
+    send_trading_alert(ticker=TICKER, plan=plan, state_note=state_note, bar_date=bar_date)
