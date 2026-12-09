@@ -5,6 +5,7 @@ import pandas as pd
 import yfinance as yf
 
 STATE_FILE_PATH = Path("soxl_portfolio_state.json")
+REVIEW_BLOCK_KEY = ">>>_REVIEW_AFTER_1Y_OPTIMIZATION_<<<"
 
 
 def load_state_and_config(path: Path = STATE_FILE_PATH) -> tuple[dict, dict]:
@@ -20,7 +21,20 @@ def load_state_and_config(path: Path = STATE_FILE_PATH) -> tuple[dict, dict]:
         "operating_cash_c": float(raw["operating_cash_c"]),
         "last_snapshot": raw.get("last_snapshot", {}),
     }
-    cfg = raw["strategy_config"]
+
+    strat = raw["strategy_config"]
+    opt_target = strat[REVIEW_BLOCK_KEY]
+
+    cfg = {
+        "ticker": str(strat["ticker"]),
+        "lookback_period": str(strat["lookback_period"]),
+        "atr_period": int(strat["atr_period"]),
+        "buy_atr_mult": float(opt_target["buy_atr_mult"]),
+        "sell_atr_mult": float(opt_target["sell_atr_mult"]),
+        "multiplier_m": float(opt_target["multiplier_m"]),
+        "use_constant_baseline": bool(opt_target["use_constant_baseline"]),
+        "baseline_target": float(opt_target["baseline_target"]),
+    }
     return state, cfg
 
 
