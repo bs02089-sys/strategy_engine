@@ -298,15 +298,14 @@ def main() -> None:
 
     discord_msg = (
         f"**[{cfg['ticker']} 코어 포지션 리포트 ({latest_date})]**\n"
-        f"• 구간: `{df.index[0].date()} ~ {latest_date}` (`{len(df)}거래일`, `{cfg['lookback_period']}`)\n"
-        f"• 종가: `${latest_close:.2f}` | {cfg['atr_period']}일 ATR: `${latest_atr:.2f}` (`{today_plan['atr_pct_display']}%`)\n"
-        f"• 기준선(Baseline): `${today_plan['effective_baseline']:,.2f}` (고정=`{cfg['use_constant_baseline']}`) | 균형가격(E): `${today_plan['e_price']:.2f}`\n"
-        f"• 승수(M): `{cfg['multiplier_m']}` | Transaction Size: `${today_plan['tx_size']:.2f}`\n"
-        f"• **매수 지정가 (-{cfg['buy_atr_mult']}×ATR)**: `${today_plan['buy_limit']:.2f}` -> `{today_plan['buy_qty']}주` (`${today_plan['buy_order_value']:.2f}`)\n"
-        f"• **매도 지정가 (+{cfg['sell_atr_mult']}×ATR)**: `${today_plan['sell_limit']:.2f}` -> `{today_plan['sell_qty']}주` (`${today_plan['sell_order_value']:.2f}`)\n"
-        f"• 시뮬레이션: 매수 `{sim['buy_fills']}회` / 매도 `{sim['sell_fills']}회` | N `{sim['final_n']}` | C `${sim['final_c']:.2f}` | H `{sim['health_pct']}%` | 총자산 `${sim['total_asset']:.2f}`"
+        f"• 구간: {df.index[0].date()} ~ {latest_date} ({len(df)}거래일, {cfg['lookback_period']})\n"
+        f"• 종가: ${latest_close:.2f} | {cfg['atr_period']}일 ATR: ${latest_atr:.2f} ({today_plan['atr_pct_display']}%)\n"
+        f"• 기준선(Baseline): ${today_plan['effective_baseline']:,.2f} (고정={cfg['use_constant_baseline']}) | 균형가격(E): ${today_plan['e_price']:.2f}\n"
+        f"• 승수(M): {cfg['multiplier_m']} | Transaction Size: ${today_plan['tx_size']:.2f}\n"
+        f"• 🟢 **매수 지정가 (-{cfg['buy_atr_mult']}×ATR)**: ${today_plan['buy_limit']:.2f} -> {today_plan['buy_qty']}주 (${today_plan['buy_order_value']:.2f})\n"
+        f"• 🔴 **매도 지정가 (+{cfg['sell_atr_mult']}×ATR)**: ${today_plan['sell_limit']:.2f} -> {today_plan['sell_qty']}주 (${today_plan['sell_order_value']:.2f})\n"
+        f"• 시뮬레이션: 매수 {sim['buy_fills']}회 / 매도 {sim['sell_fills']}회 | N {sim['final_n']} | C ${sim['final_c']:.2f} | H {sim['health_pct']}% | 총자산 ${sim['total_asset']:.2f}"
     )
-    send_discord_notification(discord_webhook, discord_msg)
 
 
 if __name__ == "__main__":
