@@ -1,3 +1,4 @@
+import math
 import os
 from datetime import datetime
 
@@ -8,12 +9,14 @@ from dotenv import load_dotenv
 load_dotenv()
 
 # =====================================================================
-# [매일 직접 수정하는 입력값]
-# 추가 투입 매수 시 기존 원금과 수량을 합산한 값으로 업데이트
+# [매일 직접 수정하는 포지션 상태 입력값 - 인포그래픽 기준]
+# LS증권 정수 주문 환경 적용 버전
 # =====================================================================
 TICKER = "SOXL"
-누적투입금 = 10000.0   # 예: 10000.0 ($10,000, 추가 매수 시 합산 금액 입력)
-보유주식수 = 200.0     # 예: 200.0 (200주, 추가 매수 시 합산 수량 입력)
+BASELINE_B = 10000.0        # B: Baseline ($)
+SHARES_N = 200.0            # N: 보유주식수 (정수)
+OPERATING_CASH_C = 10000.0  # C: 운영현금 ($)
+MULTIPLIER_M = 0.50         # M: 거래 강도 배수 (기본 0.50)
 
 ATR_PERIOD = 14
 BUY_ATR_MULT = 2.0
@@ -23,9 +26,9 @@ SELL_ATR_MULT = 0.5
 WEBHOOK_URL = os.getenv("DISCORD_WEBHOOK", "").strip()
 
 
-def fetch_daily_atr_14(ticker: str, period: int = 14) -> float:
+def fetch_daily_market_data(ticker: str, period: int = 14) -> tuple[float, float]:
     """
-    실행 시점 기준 최신 일봉 데이터를 받아와 14일 ATR(와일더 평활법)을 자동 계산합니다.
+    실행 시점 기준 최신 일봉 데이터를 받아와 최신 종가와 14일 ATR(와일더 평활법)을 반환합니다.
     """
     df = yf.download(
         ticker.upper(),
@@ -61,46 +64,85 @@ def fetch_daily_atr_14(ticker: str, period: int = 14) -> float:
     for tr in trs[period:]:
         atr = (atr * (period - 1) + tr) / float(period)
 
-    return round(atr, 4)
+    last_close = closes[-1]
+    return round(last_close, 4), round(atr, 4)
 
 
-def calc_buy_sell_limits(
-    누적투입금: float,
-    보유주식수: float,
+def calc_position_trading_plan(
+    baseline_b: float,
+    shares_n: float,
+    operating_cash_c: float,
+    price: float,
     atr_14: float,
+    multiplier_m: float = 0.50,
     buy_mult: float = 2.0,
     sell_mult: float = 0.5,
-) -> tuple[float, float, float]:
-    """
-    - 균형가격 = 누적투입금 / 보유주식수
-    - 매수 지정가 = 균형가격 - (buy_mult * ATR_14)
-    - 매도 지정가 = 균형가격 + (sell_mult * ATR_14)
-    """
-    if 보유주식수 <= 0:
-        raise ValueError("보유주식수는 0보다 커야 균형가격을 계산할 수 있습니다.")
+) -> dict[str, float]:
+    if shares_n <= 0:
+        raise ValueError("보유주식수(N)는 0보다 커야 균형가격(E)을 계산할 수 있습니다.")
+    if price <= 0:
+        raise ValueError("현재가/기준가(Price)는 0보다 커야 합니다.")
 
-    균형가격 = 누적투입금 / 보유주식수
-    매수_지정가 = round(max(0.01, 균형가격 - (buy_mult * atr_14)), 2)
-    매도_지정가 = round(균형가격 + (sell_mult * atr_14), 2)
-    return round(균형가격, 2), 매수_지정가, 매도_지정가
+    ops_target = baseline_b
+    equilibrium_e = baseline_b / shares_n
+
+    buy_limit = max(0.01, equilibrium_e - (buy_mult * atr_14))
+    sell_limit = equilibrium_e + (sell_mult * atr_14)
+
+    atr_pct = atr_14 / price
+    target_trade_t = baseline_b * atr_pct * multiplier_m
+
+    health_h = min(1.0, max(0.0, operating_cash_c / ops_target)) if ops_target > 0 else 0.0
+    buy_factor_bm = min(1.0, health_h + 0.35)
+    buy_budget = target_trade_t * buy_factor_bm
+
+    # 정수 주 단위 내림(floor) 계산
+    raw_buy_qty = buy_budget / buy_limit if buy_limit > 0 else 0.0
+    raw_sell_qty = target_trade_t / sell_limit if sell_limit > 0 else 0.0
+
+    buy_qty = int(math.floor(raw_buy_qty))
+    sell_qty = min(int(shares_n), int(math.floor(raw_sell_qty)))
+
+    est_sell_proceeds = sell_qty * sell_limit
+    if health_h >= 0.50:
+        est_income = est_sell_proceeds * 0.50 * health_h
+    else:
+        est_income = 0.0
+    est_cash_retained = max(0.0, est_sell_proceeds - est_income)
+
+    return {
+        "baseline_b": round(baseline_b, 2),
+        "ops_target": round(ops_target, 2),
+        "shares_n": int(shares_n),
+        "operating_cash_c": round(operating_cash_c, 2),
+        "price": round(price, 2),
+        "atr_14": round(atr_14, 2),
+        "atr_pct": round(atr_pct * 100.0, 2),
+        "equilibrium_e": round(equilibrium_e, 2),
+        "buy_limit": round(buy_limit, 2),
+        "sell_limit": round(sell_limit, 2),
+        "target_trade_t": round(target_trade_t, 2),
+        "health_h": round(health_h * 100.0, 1),
+        "buy_factor_bm": round(buy_factor_bm, 4),
+        "buy_budget": round(buy_budget, 2),
+        "buy_qty": buy_qty,
+        "sell_qty": sell_qty,
+        "est_income": round(est_income, 2),
+        "est_cash_retained": round(est_cash_retained, 2),
+    }
 
 
-def send_price_alert(
-    ticker: str,
-    atr_14: float,
-    균형가격: float,
-    매수_지정가: float,
-    매도_지정가: float,
-) -> bool:
+def send_trading_alert(ticker: str, plan: dict[str, float]) -> bool:
     if not WEBHOOK_URL:
         raise ValueError("환경변수 DISCORD_WEBHOOK이 설정되어 있지 않습니다.")
 
     now_str = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M")
     content = (
-        f"**{ticker.upper()}** ({now_str} · ATR14: ${atr_14:.2f})\n"
-        f"• 균형가격: **${균형가격:,.2f}**\n"
-        f"• 매수 지정가: **${매수_지정가:,.2f}**\n"
-        f"• 매도 지정가: **${매도_지정가:,.2f}**"
+        f"**{ticker.upper()}** ({now_str} · 종가: **${plan['price']:,.2f}** | ATR14: **${plan['atr_14']:,.2f}** / {plan['atr_pct']:.2f}%)\n"
+        f"• 균형가격(E): **${plan['equilibrium_e']:,.2f}** (B: ${plan['baseline_b']:,.2f} / N: {plan['shares_n']}주)\n"
+        f"• **매수 지정가:** **${plan['buy_limit']:,.2f}** → 주문 수량: **{plan['buy_qty']}주** (예산: ${plan['buy_budget']:,.2f}, BM: {plan['buy_factor_bm']:.2f})\n"
+        f"• **매도 지정가:** **${plan['sell_limit']:,.2f}** → 주문 수량: **{plan['sell_qty']}주** (목표 T: ${plan['target_trade_t']:,.2f})\n"
+        f"• 현금 건강도(H): **{plan['health_h']:.1f}%** (C: ${plan['operating_cash_c']:,.2f}) | 매도 시 예상 Income: **${plan['est_income']:,.2f}** / 잔류현금: **${plan['est_cash_retained']:,.2f}**"
     )
 
     resp = requests.post(WEBHOOK_URL, json={"content": content}, timeout=10)
@@ -109,26 +151,22 @@ def send_price_alert(
 
 
 if __name__ == "__main__":
-    atr_14 = fetch_daily_atr_14(ticker=TICKER, period=ATR_PERIOD)
-    균형가격, 매수_지정가, 매도_지정가 = calc_buy_sell_limits(
-        누적투입금=누적투입금,
-        보유주식수=보유주식수,
+    last_close, atr_14 = fetch_daily_market_data(ticker=TICKER, period=ATR_PERIOD)
+    plan = calc_position_trading_plan(
+        baseline_b=BASELINE_B,
+        shares_n=SHARES_N,
+        operating_cash_c=OPERATING_CASH_C,
+        price=last_close,
         atr_14=atr_14,
+        multiplier_m=MULTIPLIER_M,
         buy_mult=BUY_ATR_MULT,
         sell_mult=SELL_ATR_MULT,
     )
 
     print(
-        f"ATR({ATR_PERIOD}): ${atr_14:.2f} | "
-        f"균형가격: ${균형가격:,.2f} | "
-        f"매수 지정가: ${매수_지정가:,.2f} | "
-        f"매도 지정가: ${매도_지정가:,.2f}"
+        f"종가: ${plan['price']:,.2f} | ATR(14): ${plan['atr_14']:,.2f} ({plan['atr_pct']:.2f}%) | "
+        f"E: ${plan['equilibrium_e']:,.2f} | Buy: ${plan['buy_limit']:,.2f} ({plan['buy_qty']}주) | "
+        f"Sell: ${plan['sell_limit']:,.2f} ({plan['sell_qty']}주) | H: {plan['health_h']:.1f}%"
     )
 
-    send_price_alert(
-        ticker=TICKER,
-        atr_14=atr_14,
-        균형가격=균형가격,
-        매수_지정가=매수_지정가,
-        매도_지정가=매도_지정가,
-    )
+    send_trading_alert(ticker=TICKER, plan=plan)
