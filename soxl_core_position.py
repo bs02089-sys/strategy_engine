@@ -6,12 +6,21 @@ from urllib import error, request
 import pandas as pd
 import yfinance as yf
 
+try:
+    from dotenv import load_dotenv as _external_load_dotenv
+except ImportError:
+    _external_load_dotenv = None
+
 STATE_FILE_PATH = Path("soxl_portfolio_state.json")
 ENV_FILE_PATH = Path(".env")
 REVIEW_BLOCK_KEY = ">>>_REVIEW_AFTER_1Y_OPTIMIZATION_<<<"
 
 
-def load_dotenv_if_exists(env_path: Path = ENV_FILE_PATH) -> None:
+def load_dotenv(env_path: Path = ENV_FILE_PATH) -> None:
+    if _external_load_dotenv is not None:
+        _external_load_dotenv(dotenv_path=env_path, override=False)
+        return
+
     if not env_path.exists():
         return
 
@@ -31,7 +40,7 @@ def load_state_and_config(path: Path = STATE_FILE_PATH) -> tuple[dict, dict, str
     if not path.exists():
         raise FileNotFoundError(f"설정 파일이 없습니다: {path}")
 
-    load_dotenv_if_exists()
+    load_dotenv(ENV_FILE_PATH)
 
     with path.open("r", encoding="utf-8") as f:
         raw = json.load(f)
@@ -306,6 +315,7 @@ def main() -> None:
         f"• 🔴 **매도 지정가 (+{cfg['sell_atr_mult']}×ATR)**: ${today_plan['sell_limit']:.2f} -> {today_plan['sell_qty']}주 (${today_plan['sell_order_value']:.2f})\n"
         f"• 시뮬레이션: 매수 {sim['buy_fills']}회 / 매도 {sim['sell_fills']}회 | N {sim['final_n']} | C ${sim['final_c']:.2f} | H {sim['health_pct']}% | 총자산 ${sim['total_asset']:.2f}"
     )
+    send_discord_notification(discord_webhook, discord_msg)
 
 
 if __name__ == "__main__":

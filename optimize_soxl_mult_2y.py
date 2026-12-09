@@ -1,12 +1,12 @@
+import json
 import math
+from pathlib import Path
 import pandas as pd
 import vectorbt as vbt
 import yfinance as yf
 
-TICKER = "SOXL"
-LOOKBACK_PERIOD = "2y"  # 실행 시점 기준 최근 2년 자동 반영
-ATR_PERIOD = 14
-MULTIPLIER_M = 0.50
+STATE_FILE_PATH = Path("soxl_portfolio_state.json")
+REVIEW_BLOCK_KEY = ">>>_REVIEW_AFTER_1Y_OPTIMIZATION_<<<"
 
 # 현금 고갈 방지를 위한 최소 현금건강도 기준 (%)
 MIN_HEALTH_PCT = 15.0
@@ -14,12 +14,41 @@ MIN_HEALTH_PCT = 15.0
 BUY_MULTS = [1.5, 2.0, 2.5, 3.0]
 SELL_MULTS = [0.50, 0.75, 1.00, 1.25, 1.50]
 
-INIT_B = 10000.0
-INIT_N = 200.0
-INIT_C = 10000.0
+
+def load_state_and_config(path: Path = STATE_FILE_PATH) -> tuple[dict, dict]:
+    if not path.exists():
+        raise FileNotFoundError(f"설정 파일이 없습니다: {path}")
+
+    with path.open("r", encoding="utf-8") as f:
+        raw = json.load(f)
+
+    state = {
+        "baseline_b": float(raw["baseline_b"]),
+        "shares_n": float(raw["shares_n"]),
+        "operating_cash_c": float(raw["operating_cash_c"]),
+    }
+
+    strat = raw["strategy_config"]
+    opt_target = strat[REVIEW_BLOCK_KEY]
+
+    cfg = {
+        "ticker": str(strat["ticker"]),
+        "lookback_period": str(strat["lookback_period"]),
+        "atr_period": int(strat["atr_period"]),
+        "buy_atr_mult": float(opt_target["buy_atr_mult"]),
+        "sell_atr_mult": float(opt_target["sell_atr_mult"]),
+        "multiplier_m": float(opt_target["multiplier_m"]),
+        "use_constant_baseline": bool(opt_target["use_constant_baseline"]),
+        "baseline_target": float(opt_target["baseline_target"]),
+    }
+    return state, cfg
 
 
-def fetch_soxl_recent_2y(ticker: str = TICKER, period: str = LOOKBACK_PERIOD) -> pd.DataFrame:
+def fetch_soxl_recent_2y(
+    ticker: str,
+    period: str,
+    atr_period: int,
+) -> pd.DataFrame:
     df = yf.download(
         ticker,
         period=period,
@@ -51,12 +80,12 @@ def fetch_soxl_recent_2y(ticker: str = TICKER, period: str = LOOKBACK_PERIOD) ->
         trs.append(tr)
 
     atr_series = [float("nan")] * len(closes)
-    if len(closes) > ATR_PERIOD:
-        first_atr = sum(trs[1 : ATR_PERIOD + 1]) / float(ATR_PERIOD)
-        atr_series[ATR_PERIOD] = first_atr
+    if len(closes) > atr_period:
+        first_atr = sum(trs[1 : atr_period + 1]) / float(atr_period)
+        atr_series[atr_period] = first_atr
         curr_atr = first_atr
-        for i in range(ATR_PERIOD + 1, len(closes)):
-            curr_atr = (curr_atr * (ATR_PERIOD - 1) + trs[i]) / float(ATR_PERIOD)
+        for i in range(atr_period + 1, len(closes)):
+            curr_atr = (curr_atr * (atr_period - 1) + trs[i]) / float(atr_period)
             atr_series[i] = curr_atr
 
     df["ATR14"] = atr_series
@@ -65,12 +94,22 @@ def fetch_soxl_recent_2y(ticker: str = TICKER, period: str = LOOKBACK_PERIOD) ->
 
 def simulate_pair_orders(
     df: pd.DataFrame,
+    state: dict,
+    cfg: dict,
     buy_mult: float,
     sell_mult: float,
 ) -> tuple[pd.Series, pd.Series, dict[str, float]]:
-    b = INIT_B
-    n = INIT_N
-    c = INIT_C
+    use_const = bool(cfg["use_constant_baseline"])
+    base_target = float(cfg["baseline_target"])
+    mult_m = float(cfg["multiplier_m"])
+
+    init_b = float(state["baseline_b"])
+    init_n = float(state["shares_n"])
+    init_c = float(state["operating_cash_c"])
+
+    b = base_target if use_const else init_b
+    n = init_n
+    c = init_c
 
     init_total_capital = c + (n * float(df["Close"].iloc[0]))
     order_sizes = pd.Series(0.0, index=df.index, dtype=float)
@@ -89,12 +128,13 @@ def simulate_pair_orders(
         if n <= 0 or prev_close <= 0 or prev_atr <= 0:
             continue
 
-        e_price = b / n
+        effective_b = base_target if use_const else b
+        e_price = effective_b / n
         buy_limit = max(0.01, e_price - (buy_mult * prev_atr))
         sell_limit = e_price + (sell_mult * prev_atr)
 
         atr_pct = prev_atr / prev_close
-        target_t = b * atr_pct * MULTIPLIER_M
+        target_t = effective_b * atr_pct * mult_m
 
         health_h = min(1.0, max(0.0, c / b)) if b > 0 else 0.0
         buy_bm = min(1.0, health_h + 0.35)
@@ -112,7 +152,8 @@ def simulate_pair_orders(
 
         if buy_qty > 0 and day_low <= buy_limit:
             buy_cost = buy_qty * buy_limit
-            b = round(b + (buy_cost * 0.10), 2)
+            if not use_const:
+                b = round(b + (buy_cost * 0.10), 2)
             c = round(c - buy_cost, 2)
             n = round(n + buy_qty, 4)
             order_sizes.loc[idx] = float(buy_qty)
@@ -143,7 +184,12 @@ def simulate_pair_orders(
 
 
 def main() -> None:
-    df = fetch_soxl_recent_2y()
+    state, cfg = load_state_and_config()
+    df = fetch_soxl_recent_2y(
+        ticker=str(cfg["ticker"]),
+        period=str(cfg["lookback_period"]),
+        atr_period=int(cfg["atr_period"]),
+    )
     close = df["Close"]
 
     print(f"데이터 구간: {df.index[0].date()} ~ {df.index[-1].date()} (총 {len(df)}거래일)\n")
@@ -154,7 +200,7 @@ def main() -> None:
     for buy_m in BUY_MULTS:
         for sell_m in SELL_MULTS:
             label = f"Buy={buy_m:.1f} / Sell={sell_m:.2f}"
-            sizes, prices, meta = simulate_pair_orders(df, buy_m, sell_m)
+            sizes, prices, meta = simulate_pair_orders(df, state, cfg, buy_m, sell_m)
             exec_price = prices.fillna(close)
 
             pf = vbt.Portfolio.from_orders(
@@ -222,8 +268,8 @@ def main() -> None:
         f"최종 현금건강도: {best['최종현금건강도(%)']}%"
     )
     print(
-        f"`soxl_core_position.py` 반영 값 -> "
-        f"BUY_ATR_MULT = {best['buy_mult']:.1f}, SELL_ATR_MULT = {best['sell_mult']:.2f}"
+        f"`soxl_portfolio_state.json` ({REVIEW_BLOCK_KEY}) 반영 값 -> "
+        f"buy_atr_mult = {best['buy_mult']:.1f}, sell_atr_mult = {best['sell_mult']:.2f}"
     )
 
     portfolios[best["조합"]].plot().show()
