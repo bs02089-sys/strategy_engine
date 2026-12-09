@@ -18,7 +18,7 @@
     "atr_period": 14,
     ">>>_REVIEW_AFTER_1Y_OPTIMIZATION_<<<": {
       "_todo": "1년 뒤(내년 연말) 검증 파일 실행 결과에 따라 아래 승수/옵션 수정 여부 검토",
-      "buy_atr_mult": 2.0,
+      "buy_atr_mult": 3.0,
       "sell_atr_mult": 1.5,
       "multiplier_m": 0.5,
       "use_constant_baseline": true,
