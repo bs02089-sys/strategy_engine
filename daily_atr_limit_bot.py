@@ -1,6 +1,8 @@
+import json
 import math
 import os
 from datetime import datetime
+from pathlib import Path
 
 import requests
 import yfinance as yf
@@ -8,28 +10,139 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-# =====================================================================
-# [매일 직접 수정하는 포지션 상태 입력값 - 인포그래픽 기준]
-# LS증권 정수 주문 환경 적용 버전
-# =====================================================================
 TICKER = "SOXL"
-BASELINE_B = 10000.0        # B: Baseline ($)
-SHARES_N = 200.0            # N: 보유주식수 (정수)
-OPERATING_CASH_C = 10000.0  # C: 운영현금 ($)
-MULTIPLIER_M = 0.50         # M: 거래 강도 배수 (기본 0.50)
+STATE_FILE = Path("soxl_portfolio_state.json")
+
+DEFAULT_STATE = {
+    "baseline_b": 10000.0,
+    "shares_n": 200.0,
+    "operating_cash_c": 10000.0,
+    "multiplier_m": 0.50,
+    "fill_price": None,
+    "last_snapshot": {
+        "baseline_b": 10000.0,
+        "shares_n": 200.0,
+        "operating_cash_c": 10000.0,
+    },
+}
 
 ATR_PERIOD = 14
 BUY_ATR_MULT = 2.0
 SELL_ATR_MULT = 0.5
-# =====================================================================
 
 WEBHOOK_URL = os.getenv("DISCORD_WEBHOOK", "").strip()
 
 
+def load_state(path: Path = STATE_FILE) -> dict:
+    if not path.exists():
+        save_state(DEFAULT_STATE, path)
+        return json.loads(json.dumps(DEFAULT_STATE))
+
+    with path.open("r", encoding="utf-8") as f:
+        data = json.load(f)
+
+    baseline_b = float(data["baseline_b"])
+    shares_n = float(data["shares_n"])
+    operating_cash_c = float(data["operating_cash_c"])
+    multiplier_m = float(data.get("multiplier_m", 0.50))
+    fill_price = data.get("fill_price")
+    fill_price = float(fill_price) if fill_price is not None else None
+
+    snapshot = data.get("last_snapshot") or {
+        "baseline_b": baseline_b,
+        "shares_n": shares_n,
+        "operating_cash_c": operating_cash_c,
+    }
+
+    return {
+        "baseline_b": baseline_b,
+        "shares_n": shares_n,
+        "operating_cash_c": operating_cash_c,
+        "multiplier_m": multiplier_m,
+        "fill_price": fill_price,
+        "last_snapshot": {
+            "baseline_b": float(snapshot["baseline_b"]),
+            "shares_n": float(snapshot["shares_n"]),
+            "operating_cash_c": float(snapshot["operating_cash_c"]),
+        },
+    }
+
+
+def save_state(state: dict, path: Path = STATE_FILE) -> None:
+    with path.open("w", encoding="utf-8") as f:
+        json.dump(state, f, indent=2, ensure_ascii=False)
+        f.write("\n")
+
+
+def sync_state_from_json(state: dict) -> tuple[dict, str]:
+    """
+    사용자가 soxl_portfolio_state.json에서 수정한 값을 감지해
+    매수/매도 체결 시 baseline_b와 operating_cash_c를 자동 갱신합니다.
+    """
+    snap = state["last_snapshot"]
+    prev_b = snap["baseline_b"]
+    prev_n = snap["shares_n"]
+    prev_c = snap["operating_cash_c"]
+
+    curr_b = state["baseline_b"]
+    curr_n = state["shares_n"]
+    curr_c = state["operating_cash_c"]
+    fill_price = state["fill_price"]
+
+    delta_n = round(curr_n - prev_n, 4)
+    note = "변동 없음"
+
+    if delta_n > 0:
+        if fill_price is None or fill_price <= 0:
+            raise ValueError(
+                f"누적 수량이 {prev_n:g} → {curr_n:g} (+{delta_n:g}주) 증가했습니다. "
+                "soxl_portfolio_state.json의 fill_price에 실제 매수 체결가를 입력해 주세요."
+            )
+        buy_cost = delta_n * fill_price
+        new_b = round(prev_b + (buy_cost * 0.10), 2)
+        new_c = round(prev_c - buy_cost, 2)
+        state["baseline_b"] = new_b
+        state["operating_cash_c"] = new_c
+        state["fill_price"] = None
+        note = f"매수 +{delta_n:g}주 @ ${fill_price:.2f} 반영 (B: ${new_b:,.2f}, C: ${new_c:,.2f})"
+
+    elif delta_n < 0:
+        sell_qty = abs(delta_n)
+        if fill_price is None or fill_price <= 0:
+            raise ValueError(
+                f"누적 수량이 {prev_n:g} → {curr_n:g} (-{sell_qty:g}주) 감소했습니다. "
+                "soxl_portfolio_state.json의 fill_price에 실제 매도 체결가를 입력해 주세요."
+            )
+        ops_target = prev_b
+        health_h = min(1.0, max(0.0, prev_c / ops_target)) if ops_target > 0 else 0.0
+        sale_proceeds = sell_qty * fill_price
+        income = sale_proceeds * 0.50 * health_h if health_h >= 0.50 else 0.0
+        cash_retained = max(0.0, sale_proceeds - income)
+
+        new_b = round(prev_b, 2)
+        new_c = round(prev_c + cash_retained, 2)
+        state["baseline_b"] = new_b
+        state["operating_cash_c"] = new_c
+        state["fill_price"] = None
+        note = (
+            f"매도 -{sell_qty:g}주 @ ${fill_price:.2f} 반영 "
+            f"(Income: ${income:,.2f}, C: ${new_c:,.2f})"
+        )
+
+    elif round(curr_b - prev_b, 2) != 0.0 or round(curr_c - prev_c, 2) != 0.0:
+        state["fill_price"] = None
+        note = f"수동 값 반영 (B: ${curr_b:,.2f}, C: ${curr_c:,.2f})"
+
+    state["last_snapshot"] = {
+        "baseline_b": state["baseline_b"],
+        "shares_n": state["shares_n"],
+        "operating_cash_c": state["operating_cash_c"],
+    }
+    save_state(state)
+    return state, note
+
+
 def fetch_daily_market_data(ticker: str, period: int = 14) -> tuple[float, float]:
-    """
-    실행 시점 기준 최신 일봉 데이터를 받아와 최신 종가와 14일 ATR(와일더 평활법)을 반환합니다.
-    """
     df = yf.download(
         ticker.upper(),
         period="3mo",
@@ -64,8 +177,7 @@ def fetch_daily_market_data(ticker: str, period: int = 14) -> tuple[float, float
     for tr in trs[period:]:
         atr = (atr * (period - 1) + tr) / float(period)
 
-    last_close = closes[-1]
-    return round(last_close, 4), round(atr, 4)
+    return round(closes[-1], 4), round(atr, 4)
 
 
 def calc_position_trading_plan(
@@ -79,7 +191,7 @@ def calc_position_trading_plan(
     sell_mult: float = 0.5,
 ) -> dict[str, float]:
     if shares_n <= 0:
-        raise ValueError("보유주식수(N)는 0보다 커야 균형가격(E)을 계산할 수 있습니다.")
+        raise ValueError("누적 수량(N)은 0보다 커야 균형가격(E)을 계산할 수 있습니다.")
     if price <= 0:
         raise ValueError("현재가/기준가(Price)는 0보다 커야 합니다.")
 
@@ -96,24 +208,17 @@ def calc_position_trading_plan(
     buy_factor_bm = min(1.0, health_h + 0.35)
     buy_budget = target_trade_t * buy_factor_bm
 
-    # 정수 주 단위 내림(floor) 계산
-    raw_buy_qty = buy_budget / buy_limit if buy_limit > 0 else 0.0
-    raw_sell_qty = target_trade_t / sell_limit if sell_limit > 0 else 0.0
-
-    buy_qty = int(math.floor(raw_buy_qty))
-    sell_qty = min(int(shares_n), int(math.floor(raw_sell_qty)))
+    buy_qty = int(math.floor(buy_budget / buy_limit)) if buy_limit > 0 else 0
+    sell_qty = min(int(shares_n), int(math.floor(target_trade_t / sell_limit))) if sell_limit > 0 else 0
 
     est_sell_proceeds = sell_qty * sell_limit
-    if health_h >= 0.50:
-        est_income = est_sell_proceeds * 0.50 * health_h
-    else:
-        est_income = 0.0
+    est_income = est_sell_proceeds * 0.50 * health_h if health_h >= 0.50 else 0.0
     est_cash_retained = max(0.0, est_sell_proceeds - est_income)
 
     return {
         "baseline_b": round(baseline_b, 2),
         "ops_target": round(ops_target, 2),
-        "shares_n": int(shares_n),
+        "shares_n": round(shares_n, 4),
         "operating_cash_c": round(operating_cash_c, 2),
         "price": round(price, 2),
         "atr_14": round(atr_14, 2),
@@ -132,17 +237,18 @@ def calc_position_trading_plan(
     }
 
 
-def send_trading_alert(ticker: str, plan: dict[str, float]) -> bool:
+def send_trading_alert(ticker: str, plan: dict[str, float], state_note: str) -> bool:
     if not WEBHOOK_URL:
         raise ValueError("환경변수 DISCORD_WEBHOOK이 설정되어 있지 않습니다.")
 
     now_str = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M")
     content = (
         f"**{ticker.upper()}** ({now_str} · 종가: **${plan['price']:,.2f}** | ATR14: **${plan['atr_14']:,.2f}** / {plan['atr_pct']:.2f}%)\n"
-        f"• 균형가격(E): **${plan['equilibrium_e']:,.2f}** (B: ${plan['baseline_b']:,.2f} / N: {plan['shares_n']}주)\n"
+        f"• 균형가격(E): **${plan['equilibrium_e']:,.2f}** (B: ${plan['baseline_b']:,.2f} / 누적 수량: {plan['shares_n']:g}주)\n"
         f"• **매수 지정가:** **${plan['buy_limit']:,.2f}** → 주문 수량: **{plan['buy_qty']}주** (예산: ${plan['buy_budget']:,.2f}, BM: {plan['buy_factor_bm']:.2f})\n"
         f"• **매도 지정가:** **${plan['sell_limit']:,.2f}** → 주문 수량: **{plan['sell_qty']}주** (목표 T: ${plan['target_trade_t']:,.2f})\n"
-        f"• 현금 건강도(H): **{plan['health_h']:.1f}%** (C: ${plan['operating_cash_c']:,.2f}) | 매도 시 예상 Income: **${plan['est_income']:,.2f}** / 잔류현금: **${plan['est_cash_retained']:,.2f}**"
+        f"• 현금 건강도(H): **{plan['health_h']:.1f}%** (C: ${plan['operating_cash_c']:,.2f}) | 매도 시 예상 Income: **${plan['est_income']:,.2f}** / 잔류현금: **${plan['est_cash_retained']:,.2f}**\n"
+        f"• 상태 반영: {state_note}"
     )
 
     resp = requests.post(WEBHOOK_URL, json={"content": content}, timeout=10)
@@ -151,22 +257,26 @@ def send_trading_alert(ticker: str, plan: dict[str, float]) -> bool:
 
 
 if __name__ == "__main__":
+    state = load_state()
+    state, state_note = sync_state_from_json(state)
+
     last_close, atr_14 = fetch_daily_market_data(ticker=TICKER, period=ATR_PERIOD)
     plan = calc_position_trading_plan(
-        baseline_b=BASELINE_B,
-        shares_n=SHARES_N,
-        operating_cash_c=OPERATING_CASH_C,
+        baseline_b=state["baseline_b"],
+        shares_n=state["shares_n"],
+        operating_cash_c=state["operating_cash_c"],
         price=last_close,
         atr_14=atr_14,
-        multiplier_m=MULTIPLIER_M,
+        multiplier_m=state["multiplier_m"],
         buy_mult=BUY_ATR_MULT,
         sell_mult=SELL_ATR_MULT,
     )
 
     print(
-        f"종가: ${plan['price']:,.2f} | ATR(14): ${plan['atr_14']:,.2f} ({plan['atr_pct']:.2f}%) | "
-        f"E: ${plan['equilibrium_e']:,.2f} | Buy: ${plan['buy_limit']:,.2f} ({plan['buy_qty']}주) | "
-        f"Sell: ${plan['sell_limit']:,.2f} ({plan['sell_qty']}주) | H: {plan['health_h']:.1f}%"
+        f"[{state_note}] B: ${plan['baseline_b']:,.2f} | 누적 수량: {plan['shares_n']:g} | "
+        f"C: ${plan['operating_cash_c']:,.2f} | E: ${plan['equilibrium_e']:,.2f} | "
+        f"Buy: ${plan['buy_limit']:,.2f} ({plan['buy_qty']}주) | "
+        f"Sell: ${plan['sell_limit']:,.2f} ({plan['sell_qty']}주)"
     )
 
-    send_trading_alert(ticker=TICKER, plan=plan)
+    send_trading_alert(ticker=TICKER, plan=plan, state_note=state_note)
