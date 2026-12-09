@@ -1,16 +1,37 @@
 import json
 import math
+import os
 from pathlib import Path
+from urllib import error, request
 import pandas as pd
 import yfinance as yf
 
 STATE_FILE_PATH = Path("soxl_portfolio_state.json")
+ENV_FILE_PATH = Path(".env")
 REVIEW_BLOCK_KEY = ">>>_REVIEW_AFTER_1Y_OPTIMIZATION_<<<"
 
 
-def load_state_and_config(path: Path = STATE_FILE_PATH) -> tuple[dict, dict]:
+def load_dotenv_if_exists(env_path: Path = ENV_FILE_PATH) -> None:
+    if not env_path.exists():
+        return
+
+    with env_path.open("r", encoding="utf-8") as f:
+        for raw_line in f:
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, val = line.split("=", 1)
+            key = key.strip()
+            val = val.strip().strip('"').strip("'")
+            if key and key not in os.environ:
+                os.environ[key] = val
+
+
+def load_state_and_config(path: Path = STATE_FILE_PATH) -> tuple[dict, dict, str]:
     if not path.exists():
         raise FileNotFoundError(f"설정 파일이 없습니다: {path}")
+
+    load_dotenv_if_exists()
 
     with path.open("r", encoding="utf-8") as f:
         raw = json.load(f)
@@ -35,7 +56,34 @@ def load_state_and_config(path: Path = STATE_FILE_PATH) -> tuple[dict, dict]:
         "use_constant_baseline": bool(opt_target["use_constant_baseline"]),
         "baseline_target": float(opt_target["baseline_target"]),
     }
-    return state, cfg
+
+    env_webhook = os.environ.get("DISCORD_WEBHOOK", "").strip()
+    file_webhook = str(raw.get("discord_webhook", "")).strip()
+    discord_webhook = env_webhook or file_webhook
+    return state, cfg, discord_webhook
+
+
+def send_discord_notification(discord_webhook: str, message: str) -> None:
+    if not discord_webhook:
+        print("DISCORD_WEBHOOK이 설정되지 않아 알림을 건너뜁니다.")
+        return
+
+    payload = json.dumps({"content": message}).encode("utf-8")
+    req = request.Request(
+        discord_webhook,
+        data=payload,
+        headers={
+            "Content-Type": "application/json",
+            "User-Agent": "SOXL-Core-Position-Notifier/1.0",
+        },
+        method="POST",
+    )
+    try:
+        with request.urlopen(req, timeout=10) as resp:
+            if resp.status not in (200, 204):
+                print(f"디스코드 알림 응답 코드 이상: {resp.status}")
+    except error.URLError as exc:
+        print(f"디스코드 알림 전송 실패: {exc}")
 
 
 def fetch_soxl_data(ticker: str, period: str, atr_period: int) -> pd.DataFrame:
@@ -199,8 +247,32 @@ def simulate_backtest(df: pd.DataFrame, state: dict, cfg: dict) -> dict[str, flo
     }
 
 
+def build_report_text(
+    df: pd.DataFrame,
+    cfg: dict,
+    today_plan: dict[str, float | int],
+    sim: dict[str, float | int],
+) -> str:
+    start_date = df.index[0].date()
+    latest_date = df.index[-1].date()
+    latest_close = float(df["Close"].iloc[-1])
+    latest_atr = float(df["ATR"].iloc[-1])
+
+    lines = [
+        f"[{cfg['ticker']}] 기간: {start_date} ~ {latest_date} ({len(df)}거래일, {cfg['lookback_period']})",
+        f"최근 종가: ${latest_close:.2f} | {cfg['atr_period']}일 ATR: ${latest_atr:.2f} ({today_plan['atr_pct_display']}%)",
+        f"기준선(Baseline): ${today_plan['effective_baseline']:,.2f} (고정={cfg['use_constant_baseline']}) | 균형가격(E): ${today_plan['e_price']:.2f} | 승수(M): {cfg['multiplier_m']} | Transaction Size: ${today_plan['tx_size']:.2f}",
+        "-" * 72,
+        f"매수 지정가 (Buy Limit, -{cfg['buy_atr_mult']}×ATR): ${today_plan['buy_limit']:.2f} -> 주문 {today_plan['buy_qty']}주 (${today_plan['buy_order_value']:.2f})",
+        f"매도 지정가 (Sell Limit, +{cfg['sell_atr_mult']}×ATR): ${today_plan['sell_limit']:.2f} -> 주문 {today_plan['sell_qty']}주 (${today_plan['sell_order_value']:.2f})",
+        "-" * 72,
+        f"[시뮬레이션] 매수체결: {sim['buy_fills']}회 | 매도체결: {sim['sell_fills']}회 | 종료 N: {sim['final_n']} | 종료 C: ${sim['final_c']:.2f} | 현금건강도(H): {sim['health_pct']}% | 총자산: ${sim['total_asset']:.2f}",
+    ]
+    return "\n".join(lines)
+
+
 def main() -> None:
-    state, cfg = load_state_and_config()
+    state, cfg, discord_webhook = load_state_and_config()
     df = fetch_soxl_data(
         ticker=str(cfg["ticker"]),
         period=str(cfg["lookback_period"]),
@@ -221,31 +293,20 @@ def main() -> None:
     )
     sim = simulate_backtest(df, state, cfg)
 
-    print(f"[{cfg['ticker']}] 기간: {df.index[0].date()} ~ {latest_date} ({len(df)}거래일)")
-    print(
-        f"최근 종가: ${latest_close:.2f} | {cfg['atr_period']}일 ATR: ${latest_atr:.2f} "
-        f"({today_plan['atr_pct_display']}%)"
+    report_text = build_report_text(df, cfg, today_plan, sim)
+    print(report_text)
+
+    discord_msg = (
+        f"**[{cfg['ticker']} 코어 포지션 리포트 ({latest_date})]**\n"
+        f"• 구간: `{df.index[0].date()} ~ {latest_date}` (`{len(df)}거래일`, `{cfg['lookback_period']}`)\n"
+        f"• 종가: `${latest_close:.2f}` | {cfg['atr_period']}일 ATR: `${latest_atr:.2f}` (`{today_plan['atr_pct_display']}%`)\n"
+        f"• 기준선(Baseline): `${today_plan['effective_baseline']:,.2f}` (고정=`{cfg['use_constant_baseline']}`) | 균형가격(E): `${today_plan['e_price']:.2f}`\n"
+        f"• 승수(M): `{cfg['multiplier_m']}` | Transaction Size: `${today_plan['tx_size']:.2f}`\n"
+        f"• **매수 지정가 (-{cfg['buy_atr_mult']}×ATR)**: `${today_plan['buy_limit']:.2f}` -> `{today_plan['buy_qty']}주` (`${today_plan['buy_order_value']:.2f}`)\n"
+        f"• **매도 지정가 (+{cfg['sell_atr_mult']}×ATR)**: `${today_plan['sell_limit']:.2f}` -> `{today_plan['sell_qty']}주` (`${today_plan['sell_order_value']:.2f}`)\n"
+        f"• 시뮬레이션: 매수 `{sim['buy_fills']}회` / 매도 `{sim['sell_fills']}회` | N `{sim['final_n']}` | C `${sim['final_c']:.2f}` | H `{sim['health_pct']}%` | 총자산 `${sim['total_asset']:.2f}`"
     )
-    print(
-        f"기준선(Baseline): ${today_plan['effective_baseline']:,.2f} "
-        f"(고정={cfg['use_constant_baseline']}) | 균형가격(E): ${today_plan['e_price']:.2f} | "
-        f"Transaction Size: ${today_plan['tx_size']:.2f}"
-    )
-    print("-" * 72)
-    print(
-        f"매수 지정가 (Buy Limit, -{cfg['buy_atr_mult']}×ATR): ${today_plan['buy_limit']:.2f} "
-        f"-> 주문 {today_plan['buy_qty']}주 (${today_plan['buy_order_value']:.2f})"
-    )
-    print(
-        f"매도 지정가 (Sell Limit, +{cfg['sell_atr_mult']}×ATR): ${today_plan['sell_limit']:.2f} "
-        f"-> 주문 {today_plan['sell_qty']}주 (${today_plan['sell_order_value']:.2f})"
-    )
-    print("-" * 72)
-    print(
-        f"[시뮬레이션] 매수체결: {sim['buy_fills']}회 | 매도체결: {sim['sell_fills']}회 | "
-        f"종료 N: {sim['final_n']} | 종료 C: ${sim['final_c']:.2f} | "
-        f"현금건강도(H): {sim['health_pct']}% | 총자산: ${sim['total_asset']:.2f}"
-    )
+    send_discord_notification(discord_webhook, discord_msg)
 
 
 if __name__ == "__main__":

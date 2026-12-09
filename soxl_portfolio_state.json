@@ -3,6 +3,7 @@
   "baseline_b": 10000.0,
   "shares_n": 200.0,
   "operating_cash_c": 10000.0,
+  "discord_webhook": "",
   "last_snapshot": {
     "date": null,
     "close": null,
