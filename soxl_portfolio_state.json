@@ -1,12 +1,24 @@
 {
+  "_comment": "SOXL 코어 포지션 상태 및 ATR/포지션 사이징 설정",
   "baseline_b": 10000.0,
   "shares_n": 200.0,
   "operating_cash_c": 10000.0,
-  "multiplier_m": 0.5,
-  "fill_price": null,
   "last_snapshot": {
-    "baseline_b": 10000.0,
-    "shares_n": 200.0,
-    "operating_cash_c": 10000.0
+    "date": null,
+    "close": null,
+    "atr14": null,
+    "e_price": null,
+    "buy_limit": null,
+    "sell_limit": null
+  },
+  "strategy_config": {
+    "ticker": "SOXL",
+    "lookback_period": "2y",
+    "atr_period": 14,
+    "buy_atr_mult": 2.0,
+    "sell_atr_mult": 1.5,
+    "multiplier_m": 0.5,
+    "use_constant_baseline": true,
+    "baseline_target": 10000.0
   }
 }
