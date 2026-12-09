@@ -1,7 +1,7 @@
 import json
 import math
 import os
-from datetime import datetime, time
+from datetime import date, datetime, time
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -140,15 +140,15 @@ def sync_state_from_json(state: dict) -> tuple[dict, str]:
     return state, note
 
 
-def _latest_completed_us_trade_date() -> datetime.date:
+def _latest_completed_us_trade_date() -> date:
     """
     미국 동부시간(America/New_York) 기준 정규장 마감(16:00 ET) 이전이면
     당일 일봉이 아직 완성되지 않은 것으로 보고 전일 날짜를 상한으로 둡니다.
     """
     ny_now = datetime.now(ZoneInfo("America/New_York"))
-    today = ny_now.date()
+    today: date = ny_now.date()
     if ny_now.time() < time(16, 0):
-        return today - pd.Timedelta(days=1)
+        return (pd.Timestamp(today) - pd.Timedelta(days=1)).date()
     return today
 
 
@@ -189,8 +189,9 @@ def fetch_daily_market_data(ticker: str, period: int = 14) -> tuple[float, float
     df = df.sort_index()
     df = df[~df.index.duplicated(keep="last")]
 
-    max_date = _latest_completed_us_trade_date()
-    df = df[df.index.date <= max_date]
+    max_date: date = _latest_completed_us_trade_date()
+    mask = [pd.Timestamp(ts).date() <= max_date for ts in df.index]
+    df = df.loc[mask]
     df = df[(df["High"] > 0) & (df["Low"] > 0) & (df["Close"] > 0)]
 
     if len(df) < period + 1:
@@ -214,7 +215,7 @@ def fetch_daily_market_data(ticker: str, period: int = 14) -> tuple[float, float
         atr = (atr * (period - 1) + tr) / float(period)
 
     last_close = closes[-1]
-    last_date_str = df.index[-1].strftime("%Y-%m-%d")
+    last_date_str = pd.Timestamp(df.index[-1]).strftime("%Y-%m-%d")
     return round(last_close, 4), round(atr, 4), last_date_str
 
 
