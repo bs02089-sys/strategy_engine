@@ -38,6 +38,11 @@ from soxl_tqqq_2sigma_count import (
     signal_frame,
 )
 
+try:
+    from dotenv import load_dotenv as _external_load_dotenv
+except ImportError:
+    _external_load_dotenv = None
+    
 KST = ZoneInfo("Asia/Seoul")
 
 # ==================== 설정 ====================
