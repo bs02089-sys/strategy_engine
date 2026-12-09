@@ -1,191 +1,282 @@
-"""
-SOXL Core Position 일일 리포트 (롤링 σ 버전)
-
-- 매 거래일 종가가 확정되면 최근 VOL_WINDOW개 로그수익률의 표준편차(일간 σ)를
-  다시 계산한다. 새 수익률이 들어오고 가장 오래된 수익률이 빠지는 롤링 방식이다.
-- 지정가는 로그식으로 계산한다.
-    매도 = 종가 * exp(+SELL_K * σ)
-    매수 = 종가 * exp(-BUY_K  * σ)
-- 과거 날짜 기준 값을 보고 싶으면 날짜를 인자로 준다. (이 경우 Discord 전송 안 함)
-    python soxl_core_position.py 2026-11-30
-
-환경변수 DISCORD_WEBHOOK 이 없으면 콘솔에만 출력한다.
-"""
-
+import json
+import math
 import os
-import sys
 from datetime import datetime
-from zoneinfo import ZoneInfo
+from pathlib import Path
 
-import numpy as np
-import pandas as pd
 import requests
 import yfinance as yf
+from dotenv import load_dotenv
 
-# ====================== 설정 ======================
+load_dotenv()
+
 TICKER = "SOXL"
-VOL_WINDOW = 60             # 롤링 윈도우 (거래일 수). 백테스트에서 체결 빈도가 가장 안정적이었던 값
-HISTORY_PERIOD = "1y"       # 조회 기간 (윈도우 + 여유분 확보용)
+STATE_FILE = Path("soxl_portfolio_state.json")
 
-# 일간 σ(60일) 기준 배수 (로그식).
-# 백테스트(2010~2026, 목표: 매도 평균 5거래일/매수 평균 60거래일에 1회 체결)에서
-# 전체 표본 k = 매도 1.13 / 매수 3.07, 전반부 k = 약 1.09 / 3.02 였다.
-# 체결 빈도 목표를 바꾸면 soxl_window_backtest.py 의 TARGETS 로 다시 구할 것.
-SELL_K = 1.1
-BUY_K = 3.0
+DEFAULT_STATE = {
+    "baseline_b": 10000.0,
+    "shares_n": 200.0,
+    "operating_cash_c": 10000.0,
+    "multiplier_m": 0.50,
+    "fill_price": None,
+    "last_snapshot": {
+        "baseline_b": 10000.0,
+        "shares_n": 200.0,
+        "operating_cash_c": 10000.0,
+    },
+}
 
-# 체결 시 수량 규칙 (알림 문구용, 백테스트 시뮬레이션과 같은 규칙)
-# 목표 금액은 본인이 정하는 값이며 이 코드는 보유 수량을 알지 못한다.
-BUY_FRAC = 0.4              # 목표 대비 부족분 중 매수할 비율
+ATR_PERIOD = 14
+BUY_ATR_MULT = 2.0
+SELL_ATR_MULT = 0.5
 
-NY_TZ = ZoneInfo("America/New_York")
-MARKET_CLOSE_HOUR = 16      # 뉴욕 시간 기준 정규장 마감
-# ==================================================
-
-
-def load_closes(ticker: str, as_of: str | None = None) -> pd.Series:
-    """확정된 종가 시리즈를 반환한다. 장중 미완성 봉은 제외한다."""
-    df = yf.download(
-        ticker,
-        period=HISTORY_PERIOD,
-        interval="1d",
-        auto_adjust=False,   # 지정가 계산용이므로 배당 보정하지 않은 실제 종가
-        progress=False,
-    )
-    if df.empty:
-        raise ValueError(f"{ticker} 데이터 조회 실패")
-
-    close = df["Close"]
-    if isinstance(close, pd.DataFrame):
-        close = close.iloc[:, 0]
-    close = close.dropna().astype(float)
-    close.index = pd.DatetimeIndex(close.index).tz_localize(None).normalize()
-
-    if as_of:
-        close = close[close.index <= pd.Timestamp(as_of)]
-    else:
-        now_ny = datetime.now(NY_TZ)
-        if close.index[-1].date() == now_ny.date() and now_ny.hour < MARKET_CLOSE_HOUR:
-            close = close.iloc[:-1]
-
-    if close.empty:
-        raise ValueError("기준일 이전 데이터가 없습니다.")
-    return close
+WEBHOOK_URL = os.getenv("DISCORD_WEBHOOK", "").strip()
 
 
-def compute_rolling_vol(close: pd.Series, window: int) -> dict:
-    """롤링 일간 σ와, 다음 거래일에 윈도우가 어떻게 움직일지를 계산한다."""
-    log_close = pd.Series(np.log(close.to_numpy()), index=close.index)
-    log_ret = log_close.diff().dropna()
-    if len(log_ret) < window + 1:
-        raise ValueError(f"데이터 부족: 수익률 {len(log_ret)}개 (필요 {window + 1}개)")
+def load_state(path: Path = STATE_FILE) -> dict:
+    if not path.exists():
+        save_state(DEFAULT_STATE, path)
+        return json.loads(json.dumps(DEFAULT_STATE))
 
-    rolling = log_ret.rolling(window).std()
-    sigma = float(rolling.iloc[-1])
-    prev_sigma = float(rolling.iloc[-2])
-    if not np.isfinite(sigma) or sigma <= 0:
-        raise ValueError(f"변동성 계산 오류: sigma={sigma}")
+    with path.open("r", encoding="utf-8") as f:
+        data = json.load(f)
 
-    win = log_ret.iloc[-window:]
-    leaving_date = win.index[0]             # 다음 거래일에 윈도우에서 빠질 수익률의 날짜
-    leaving_ret = float(win.iloc[0])
-    # 내일 수익률이 0%라고 가정했을 때의 σ (롤링 효과를 가늠하기 위한 참고값)
-    flat_next = np.append(win.to_numpy()[1:], 0.0)
-    sigma_next_flat = float(np.std(flat_next, ddof=1))
+    baseline_b = float(data["baseline_b"])
+    shares_n = float(data["shares_n"])
+    operating_cash_c = float(data["operating_cash_c"])
+    multiplier_m = float(data.get("multiplier_m", 0.50))
+    fill_price = data.get("fill_price")
+    fill_price = float(fill_price) if fill_price is not None else None
+
+    snapshot = data.get("last_snapshot") or {
+        "baseline_b": baseline_b,
+        "shares_n": shares_n,
+        "operating_cash_c": operating_cash_c,
+    }
 
     return {
-        "asof": close.index[-1],
-        "price": float(close.iloc[-1]),
-        "sigma": sigma,
-        "prev_sigma": prev_sigma,
-        "ann_vol": sigma * np.sqrt(252),
-        "window_start": win.index[0],
-        "leaving_date": leaving_date,
-        "leaving_ret": leaving_ret,
-        "sigma_next_flat": sigma_next_flat,
+        "baseline_b": baseline_b,
+        "shares_n": shares_n,
+        "operating_cash_c": operating_cash_c,
+        "multiplier_m": multiplier_m,
+        "fill_price": fill_price,
+        "last_snapshot": {
+            "baseline_b": float(snapshot["baseline_b"]),
+            "shares_n": float(snapshot["shares_n"]),
+            "operating_cash_c": float(snapshot["operating_cash_c"]),
+        },
     }
 
 
-def calculate_limits(price: float, sigma: float) -> tuple[float, float]:
-    sell_price = price * np.exp(SELL_K * sigma)
-    buy_price = price * np.exp(-BUY_K * sigma)
-    return round(sell_price, 2), round(buy_price, 2)
+def save_state(state: dict, path: Path = STATE_FILE) -> None:
+    with path.open("w", encoding="utf-8") as f:
+        json.dump(state, f, indent=2, ensure_ascii=False)
+        f.write("\n")
 
 
-def build_message(v: dict) -> str:
-    price, sigma = v["price"], v["sigma"]
-    sell_price, buy_price = calculate_limits(price, sigma)
+def sync_state_from_json(state: dict) -> tuple[dict, str]:
+    """
+    사용자가 soxl_portfolio_state.json에서 수정한 값을 감지해
+    매수/매도 체결 시 baseline_b와 operating_cash_c를 자동 갱신합니다.
+    """
+    snap = state["last_snapshot"]
+    prev_b = snap["baseline_b"]
+    prev_n = snap["shares_n"]
+    prev_c = snap["operating_cash_c"]
 
-    sell_pct = (sell_price / price - 1) * 100
-    buy_pct = (buy_price / price - 1) * 100
-    sigma_chg = (sigma / v["prev_sigma"] - 1) * 100
-    next_chg = (v["sigma_next_flat"] / sigma - 1) * 100
+    curr_b = state["baseline_b"]
+    curr_n = state["shares_n"]
+    curr_c = state["operating_cash_c"]
+    fill_price = state["fill_price"]
 
-    return f"""**{TICKER} 코어 포지션 일일 리포트**
-기준일(마지막 확정 종가): {v['asof'].strftime('%Y-%m-%d')}
+    delta_n = round(curr_n - prev_n, 4)
+    note = "변동 없음"
 
-**현재 상태**
-• 종가: `${price:.2f}`
-• {VOL_WINDOW}일 롤링 일간 σ: **{sigma * 100:.2f}%** (전일 대비 {sigma_chg:+.1f}%)
-• 연율 변동성: {v['ann_vol']:.0%}
+    if delta_n > 0:
+        if fill_price is None or fill_price <= 0:
+            raise ValueError(
+                f"누적 수량이 {prev_n:g} → {curr_n:g} (+{delta_n:g}주) 증가했습니다. "
+                "soxl_portfolio_state.json의 fill_price에 실제 매수 체결가를 입력해 주세요."
+            )
+        buy_cost = delta_n * fill_price
+        new_b = round(prev_b + (buy_cost * 0.10), 2)
+        new_c = round(prev_c - buy_cost, 2)
+        state["baseline_b"] = new_b
+        state["operating_cash_c"] = new_c
+        state["fill_price"] = None
+        note = f"매수 +{delta_n:g}주 @ ${fill_price:.2f} 반영 (B: ${new_b:,.2f}, C: ${new_c:,.2f})"
 
-**롤링 윈도우**
-• 윈도우 시작: {v['window_start'].strftime('%Y-%m-%d')}
-• 다음 거래일에 빠질 수익률: {v['leaving_date'].strftime('%Y-%m-%d')} ({v['leaving_ret'] * 100:+.1f}%)
-• 내일 수익률 0% 가정 시 σ: {v['sigma_next_flat'] * 100:.2f}% ({next_chg:+.1f}%)
+    elif delta_n < 0:
+        sell_qty = abs(delta_n)
+        if fill_price is None or fill_price <= 0:
+            raise ValueError(
+                f"누적 수량이 {prev_n:g} → {curr_n:g} (-{sell_qty:g}주) 감소했습니다. "
+                "soxl_portfolio_state.json의 fill_price에 실제 매도 체결가를 입력해 주세요."
+            )
+        ops_target = prev_b
+        health_h = min(1.0, max(0.0, prev_c / ops_target)) if ops_target > 0 else 0.0
+        sale_proceeds = sell_qty * fill_price
+        income = sale_proceeds * 0.50 * health_h if health_h >= 0.50 else 0.0
+        cash_retained = max(0.0, sale_proceeds - income)
 
-**지정가 제안 (매도 {SELL_K}σ / 매수 {BUY_K}σ, 로그식)**
-• 매도 지정가: **`${sell_price:.2f}`** ({sell_pct:+.1f}%)
-• 매수 지정가: **`${buy_price:.2f}`** ({buy_pct:+.1f}%)
-
-**주문 수량 규칙 (증권사 앱에서 직접 계산)**
-• 매도 체결 시: 보유 평가액 중 **목표 금액을 초과한 만큼만** 매도 (목표 이하이면 매도하지 않음)
-• 매수 체결 시: 목표 금액 대비 **부족분의 약 {BUY_FRAC:.0%}**를 현금 한도 안에서 매수
-• 목표 금액은 본인이 정하는 값입니다 (고정 또는 주기적 재설정).
-
-※ 지정가는 매 거래일 σ가 롤링되며 바뀝니다. 참고용 계산이며 투자 자문이 아닙니다."""
-
-
-def send_discord(webhook_url: str | None, content: str) -> bool:
-    if not webhook_url:
-        print("(DISCORD_WEBHOOK 없음 - 콘솔 출력만 수행)")
-        return True
-    try:
-        r = requests.post(
-            webhook_url,
-            json={"content": content, "username": f"{TICKER} Core Position Bot"},
-            timeout=10,
+        new_b = round(prev_b, 2)
+        new_c = round(prev_c + cash_retained, 2)
+        state["baseline_b"] = new_b
+        state["operating_cash_c"] = new_c
+        state["fill_price"] = None
+        note = (
+            f"매도 -{sell_qty:g}주 @ ${fill_price:.2f} 반영 "
+            f"(Income: ${income:,.2f}, C: ${new_c:,.2f})"
         )
-        r.raise_for_status()
-        print("Discord 알림 전송 완료")
-        return True
-    except requests.RequestException as e:
-        print(f"Discord 전송 실패: {e}")
-        return False
+
+    elif round(curr_b - prev_b, 2) != 0.0 or round(curr_c - prev_c, 2) != 0.0:
+        state["fill_price"] = None
+        note = f"수동 값 반영 (B: ${curr_b:,.2f}, C: ${curr_c:,.2f})"
+
+    state["last_snapshot"] = {
+        "baseline_b": state["baseline_b"],
+        "shares_n": state["shares_n"],
+        "operating_cash_c": state["operating_cash_c"],
+    }
+    save_state(state)
+    return state, note
 
 
-def main() -> int:
-    as_of = sys.argv[1] if len(sys.argv) > 1 else None
-    webhook = None if as_of else os.getenv("DISCORD_WEBHOOK")
+def fetch_daily_market_data(ticker: str, period: int = 14) -> tuple[float, float]:
+    df = yf.download(
+        ticker.upper(),
+        period="3mo",
+        interval="1d",
+        auto_adjust=True,
+        progress=False,
+    )
+    if df is None or df.empty:
+        raise RuntimeError(f"[{ticker.upper()}] 일봉 데이터를 불러오지 못했습니다.")
 
-    print("=" * 60)
-    print(f"{TICKER} Core Position | 실행 {datetime.now().strftime('%Y-%m-%d %H:%M')}"
-          + (f" | 기준일 지정: {as_of}" if as_of else ""))
-    print("=" * 60)
+    if hasattr(df.columns, "nlevels") and df.columns.nlevels > 1:
+        df.columns = df.columns.get_level_values(0)
 
-    try:
-        close = load_closes(TICKER, as_of)
-        vol = compute_rolling_vol(close, VOL_WINDOW)
-        message = build_message(vol)
-    except Exception as e:
-        msg = f"❌ {TICKER} 계산 실패\n{e}"
-        print(msg)
-        send_discord(webhook, msg)
-        return 1
+    df = df.dropna(subset=["High", "Low", "Close"])
+    if len(df) < period + 1:
+        raise ValueError(f"ATR 계산에 필요한 일봉 데이터가 부족합니다. (현재 {len(df)}일)")
 
-    print(message)
-    return 0 if send_discord(webhook, message) else 1
+    highs = df["High"].astype(float).tolist()
+    lows = df["Low"].astype(float).tolist()
+    closes = df["Close"].astype(float).tolist()
+
+    trs: list[float] = []
+    for i in range(1, len(closes)):
+        tr = max(
+            highs[i] - lows[i],
+            abs(highs[i] - closes[i - 1]),
+            abs(lows[i] - closes[i - 1]),
+        )
+        trs.append(tr)
+
+    atr = sum(trs[:period]) / float(period)
+    for tr in trs[period:]:
+        atr = (atr * (period - 1) + tr) / float(period)
+
+    return round(closes[-1], 4), round(atr, 4)
+
+
+def calc_position_trading_plan(
+    baseline_b: float,
+    shares_n: float,
+    operating_cash_c: float,
+    price: float,
+    atr_14: float,
+    multiplier_m: float = 0.50,
+    buy_mult: float = 2.0,
+    sell_mult: float = 0.5,
+) -> dict[str, float]:
+    if shares_n <= 0:
+        raise ValueError("누적 수량(N)은 0보다 커야 균형가격(E)을 계산할 수 있습니다.")
+    if price <= 0:
+        raise ValueError("현재가/기준가(Price)는 0보다 커야 합니다.")
+
+    ops_target = baseline_b
+    equilibrium_e = baseline_b / shares_n
+
+    buy_limit = max(0.01, equilibrium_e - (buy_mult * atr_14))
+    sell_limit = equilibrium_e + (sell_mult * atr_14)
+
+    atr_pct = atr_14 / price
+    target_trade_t = baseline_b * atr_pct * multiplier_m
+
+    health_h = min(1.0, max(0.0, operating_cash_c / ops_target)) if ops_target > 0 else 0.0
+    buy_factor_bm = min(1.0, health_h + 0.35)
+    buy_budget = target_trade_t * buy_factor_bm
+
+    buy_qty = int(math.floor(buy_budget / buy_limit)) if buy_limit > 0 else 0
+    sell_qty = min(int(shares_n), int(math.floor(target_trade_t / sell_limit))) if sell_limit > 0 else 0
+
+    est_sell_proceeds = sell_qty * sell_limit
+    est_income = est_sell_proceeds * 0.50 * health_h if health_h >= 0.50 else 0.0
+    est_cash_retained = max(0.0, est_sell_proceeds - est_income)
+
+    return {
+        "baseline_b": round(baseline_b, 2),
+        "ops_target": round(ops_target, 2),
+        "shares_n": round(shares_n, 4),
+        "operating_cash_c": round(operating_cash_c, 2),
+        "price": round(price, 2),
+        "atr_14": round(atr_14, 2),
+        "atr_pct": round(atr_pct * 100.0, 2),
+        "equilibrium_e": round(equilibrium_e, 2),
+        "buy_limit": round(buy_limit, 2),
+        "sell_limit": round(sell_limit, 2),
+        "target_trade_t": round(target_trade_t, 2),
+        "health_h": round(health_h * 100.0, 1),
+        "buy_factor_bm": round(buy_factor_bm, 4),
+        "buy_budget": round(buy_budget, 2),
+        "buy_qty": buy_qty,
+        "sell_qty": sell_qty,
+        "est_income": round(est_income, 2),
+        "est_cash_retained": round(est_cash_retained, 2),
+    }
+
+
+def send_trading_alert(ticker: str, plan: dict[str, float], state_note: str) -> bool:
+    if not WEBHOOK_URL:
+        raise ValueError("환경변수 DISCORD_WEBHOOK이 설정되어 있지 않습니다.")
+
+    now_str = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M")
+    content = (
+        f"**{ticker.upper()}** ({now_str} · 종가: **${plan['price']:,.2f}** | ATR14: **${plan['atr_14']:,.2f}** / {plan['atr_pct']:.2f}%)\n"
+        f"• 균형가격(E): **${plan['equilibrium_e']:,.2f}** (B: ${plan['baseline_b']:,.2f} / 누적 수량: {plan['shares_n']:g}주)\n"
+        f"• **매수 지정가:** **${plan['buy_limit']:,.2f}** → 주문 수량: **{plan['buy_qty']}주** (예산: ${plan['buy_budget']:,.2f}, BM: {plan['buy_factor_bm']:.2f})\n"
+        f"• **매도 지정가:** **${plan['sell_limit']:,.2f}** → 주문 수량: **{plan['sell_qty']}주** (목표 T: ${plan['target_trade_t']:,.2f})\n"
+        f"• 현금 건강도(H): **{plan['health_h']:.1f}%** (C: ${plan['operating_cash_c']:,.2f}) | 매도 시 예상 Income: **${plan['est_income']:,.2f}** / 잔류현금: **${plan['est_cash_retained']:,.2f}**\n"
+        f"• 상태 반영: {state_note}"
+    )
+
+    resp = requests.post(WEBHOOK_URL, json={"content": content}, timeout=10)
+    resp.raise_for_status()
+    return True
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    state = load_state()
+    state, state_note = sync_state_from_json(state)
+
+    last_close, atr_14 = fetch_daily_market_data(ticker=TICKER, period=ATR_PERIOD)
+    plan = calc_position_trading_plan(
+        baseline_b=state["baseline_b"],
+        shares_n=state["shares_n"],
+        operating_cash_c=state["operating_cash_c"],
+        price=last_close,
+        atr_14=atr_14,
+        multiplier_m=state["multiplier_m"],
+        buy_mult=BUY_ATR_MULT,
+        sell_mult=SELL_ATR_MULT,
+    )
+
+    print(
+        f"[{state_note}] B: ${plan['baseline_b']:,.2f} | 누적 수량: {plan['shares_n']:g} | "
+        f"C: ${plan['operating_cash_c']:,.2f} | E: ${plan['equilibrium_e']:,.2f} | "
+        f"Buy: ${plan['buy_limit']:,.2f} ({plan['buy_qty']}주) | "
+        f"Sell: ${plan['sell_limit']:,.2f} ({plan['sell_qty']}주)"
+    )
+
+    send_trading_alert(ticker=TICKER, plan=plan, state_note=state_note)
