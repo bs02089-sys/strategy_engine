@@ -1,0 +1,12 @@
+{
+  "baseline_b": 10000.0,
+  "shares_n": 200.0,
+  "operating_cash_c": 10000.0,
+  "multiplier_m": 0.5,
+  "fill_price": null,
+  "last_snapshot": {
+    "baseline_b": 10000.0,
+    "shares_n": 200.0,
+    "operating_cash_c": 10000.0
+  }
+}
