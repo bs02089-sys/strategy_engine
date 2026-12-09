@@ -1,4 +1,4 @@
-"""soxl_tqqq_sigma_alert.py
+"""soxl_tqqq_2sigma_alert.py
 
 SOXL/TQQQ 롤링 시그마 기반 매수·매도 목표가 알림
 - 매수: 롤링 WINDOW일 MULT σ LOC (센트 내림)
