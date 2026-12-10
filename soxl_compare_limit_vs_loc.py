@@ -13,6 +13,7 @@ except ImportError:
 STATE_FILE_PATH = Path("soxl_portfolio_state.json")
 ENV_FILE_PATH = Path(".env")
 REVIEW_BLOCK_KEY = ">>>_REVIEW_AFTER_1Y_OPTIMIZATION_<<<"
+ATR_PERIODS = (14, 20)
 
 
 def load_dotenv(env_path: Path = ENV_FILE_PATH) -> None:
@@ -60,25 +61,7 @@ def load_state_and_config(path: Path = STATE_FILE_PATH) -> tuple[dict, dict]:
     return state, cfg
 
 
-def fetch_soxl_data(ticker: str, period: str, atr_period: int) -> pd.DataFrame:
-    df = yf.download(
-        ticker,
-        period=period,
-        interval="1d",
-        auto_adjust=True,
-        progress=False,
-        threads=False,
-    )
-    if df is None or df.empty:
-        raise RuntimeError(f"{ticker} 일봉 데이터를 불러오지 못했습니다.")
-
-    if hasattr(df.columns, "nlevels") and df.columns.nlevels > 1:
-        df.columns = df.columns.get_level_values(0)
-
-    df = df[["Open", "High", "Low", "Close"]].dropna().copy()
-    df = df.sort_index()
-    df = df[~df.index.duplicated(keep="last")]
-
+def compute_wilder_atr(df: pd.DataFrame, atr_period: int) -> pd.Series:
     highs = df["High"].astype(float).tolist()
     lows = df["Low"].astype(float).tolist()
     closes = df["Close"].astype(float).tolist()
@@ -101,8 +84,37 @@ def fetch_soxl_data(ticker: str, period: str, atr_period: int) -> pd.DataFrame:
             curr_atr = (curr_atr * (atr_period - 1) + trs[i]) / float(atr_period)
             atr_series[i] = curr_atr
 
-    df["ATR"] = atr_series
-    df = df.dropna(subset=["ATR"]).copy()
+    return pd.Series(atr_series, index=df.index, name=f"ATR_{atr_period}")
+
+
+def fetch_soxl_data(
+    ticker: str, period: str, atr_periods: tuple[int, ...]
+) -> pd.DataFrame:
+    df = yf.download(
+        ticker,
+        period=period,
+        interval="1d",
+        auto_adjust=True,
+        progress=False,
+        threads=False,
+    )
+    if df is None or df.empty:
+        raise RuntimeError(f"{ticker} 일봉 데이터를 불러오지 못했습니다.")
+
+    if hasattr(df.columns, "nlevels") and df.columns.nlevels > 1:
+        df.columns = df.columns.get_level_values(0)
+
+    df = df[["Open", "High", "Low", "Close"]].dropna().copy()
+    df = df.sort_index()
+    df = df[~df.index.duplicated(keep="last")]
+
+    atr_cols = []
+    for p in atr_periods:
+        col_name = f"ATR_{p}"
+        df[col_name] = compute_wilder_atr(df, int(p))
+        atr_cols.append(col_name)
+
+    df = df.dropna(subset=atr_cols).copy()
     return df
 
 
@@ -151,10 +163,15 @@ def simulate_mode(
     df: pd.DataFrame,
     state: dict,
     cfg: dict,
+    atr_period: int,
     mode: str,  # "limit" (장중 저가/고가 터치 근사) or "loc" (종가 기준 근사)
 ) -> dict[str, float | int | str]:
     if mode not in {"limit", "loc"}:
         raise ValueError(f"지원하지 않는 모드입니다: {mode}")
+
+    atr_col = f"ATR_{atr_period}"
+    if atr_col not in df.columns:
+        raise KeyError(f"데이터프레임에 {atr_col} 컬럼이 없습니다.")
 
     use_const = bool(cfg["use_constant_baseline"])
     base_target = float(cfg["baseline_target"])
@@ -169,7 +186,7 @@ def simulate_mode(
 
     for i in range(1, len(df)):
         prev_close = float(df["Close"].iloc[i - 1])
-        prev_atr = float(df["ATR"].iloc[i - 1])
+        prev_atr = float(df[atr_col].iloc[i - 1])
         day_low = float(df["Low"].iloc[i])
         day_high = float(df["High"].iloc[i])
         day_close = float(df["Close"].iloc[i])
@@ -221,7 +238,6 @@ def simulate_mode(
         total_val = c + (n * day_close)
         equity_curve.append(total_val)
 
-    # 최대 낙폭(MDD, %) 계산
     peak = equity_curve[0] if equity_curve else 0.0
     max_dd_pct = 0.0
     for val in equity_curve:
@@ -237,6 +253,7 @@ def simulate_mode(
     health_pct = round(min(1.0, max(0.0, c / b)) * 100.0, 1) if b > 0 else 0.0
 
     return {
+        "atr_period": atr_period,
         "mode": mode.upper(),
         "buy_mult": cfg["buy_atr_mult"],
         "sell_mult": cfg["sell_atr_mult"],
@@ -256,20 +273,23 @@ def main() -> None:
     df = fetch_soxl_data(
         ticker=str(cfg["ticker"]),
         period=str(cfg["lookback_period"]),
-        atr_period=int(cfg["atr_period"]),
+        atr_periods=ATR_PERIODS,
     )
 
-    res_limit = simulate_mode(df, state, cfg, mode="limit")
-    res_loc = simulate_mode(df, state, cfg, mode="loc")
+    results = []
+    for p in ATR_PERIODS:
+        results.append(simulate_mode(df, state, cfg, atr_period=p, mode="limit"))
+        results.append(simulate_mode(df, state, cfg, atr_period=p, mode="loc"))
 
     print(
         f"[{cfg['ticker']}] 기간: {df.index[0].date()} ~ {df.index[-1].date()} "
-        f"({len(df)}거래일, {cfg['lookback_period']}, ATR={cfg['atr_period']}, M={cfg['multiplier_m']})"
+        f"({len(df)}거래일, {cfg['lookback_period']}, ATR={list(ATR_PERIODS)}, M={cfg['multiplier_m']})"
     )
-    print("-" * 92)
-    for r in (res_limit, res_loc):
+    print("-" * 104)
+    for r in results:
         print(
-            f"{r['mode']:5s} | 매수승수:{r['buy_mult']} 매도승수:{r['sell_mult']} | "
+            f"ATR:{r['atr_period']:2d} | {r['mode']:5s} | "
+            f"매수승수:{r['buy_mult']} 매도승수:{r['sell_mult']} | "
             f"매수:{r['buy_fills']}회 매도:{r['sell_fills']}회 | "
             f"MDD:{r['max_dd_pct']}% | 종료N:{r['final_n']} 종료C:${r['final_c']:,.2f} "
             f"H:{r['health_pct']}% | 총자산:${r['total_asset']:,.2f}"
