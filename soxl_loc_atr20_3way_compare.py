@@ -1,0 +1,386 @@
+import json
+import math
+import os
+from pathlib import Path
+import pandas as pd
+import yfinance as yf
+
+try:
+    from dotenv import load_dotenv as _external_load_dotenv
+except ImportError:
+    _external_load_dotenv = None
+
+STATE_FILE_PATH = Path("soxl_portfolio_state.json")
+ENV_FILE_PATH = Path(".env")
+REVIEW_BLOCK_KEY = ">>>_REVIEW_AFTER_1Y_OPTIMIZATION_<<<"
+DEFAULT_ATR_PERIOD = 20
+COMPARE_ATR_PERIODS = (20, 14)
+EXECUTION_MODE = "LOC"
+DEFAULT_B_RAISE_PCT = 0.10
+
+
+def load_dotenv(env_path: Path = ENV_FILE_PATH) -> None:
+    if _external_load_dotenv is not None:
+        _external_load_dotenv(dotenv_path=env_path, override=False)
+        return
+
+    if not env_path.exists():
+        return
+
+    with env_path.open("r", encoding="utf-8") as f:
+        for raw_line in f:
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, val = line.split("=", 1)
+            key = key.strip()
+            val = val.strip().strip('"').strip("'")
+            if key and key not in os.environ:
+                os.environ[key] = val
+
+
+def load_state_and_config(path: Path = STATE_FILE_PATH) -> tuple[dict, dict]:
+    if not path.exists():
+        raise FileNotFoundError(f"설정 파일이 없습니다: {path}")
+
+    load_dotenv(ENV_FILE_PATH)
+
+    with path.open("r", encoding="utf-8") as f:
+        raw = json.load(f)
+
+    raw_baseline = raw.get("baseline", raw.get("baseline_b"))
+    raw_shares = raw.get("shares", raw.get("shares_n"))
+    raw_cash = raw.get("operating_cash", raw.get("operating_cash_c"))
+
+    state = {
+        "baseline_b": float(raw_baseline),
+        "shares_n": int(float(raw_shares)),
+        "operating_cash_c": float(raw_cash),
+    }
+
+    strat = raw["strategy_config"]
+    opt_target = strat[REVIEW_BLOCK_KEY]
+
+    atr_period = int(strat.get("atr_period", DEFAULT_ATR_PERIOD))
+    if atr_period == 14 and DEFAULT_ATR_PERIOD == 20:
+        atr_period = DEFAULT_ATR_PERIOD
+
+    cfg = {
+        "ticker": str(strat["ticker"]),
+        "lookback_period": str(strat["lookback_period"]),
+        "atr_period": atr_period,
+        "execution_mode": EXECUTION_MODE,
+        "buy_atr_mult": float(opt_target["buy_atr_mult"]),
+        "sell_atr_mult": float(opt_target["sell_atr_mult"]),
+        "multiplier_m": float(opt_target["multiplier_m"]),
+        "baseline_target": float(opt_target["baseline_target"]),
+        "b_raise_pct": float(opt_target.get("b_raise_pct", DEFAULT_B_RAISE_PCT)),
+    }
+    return state, cfg
+
+
+def fetch_raw_ohlc(ticker: str, period: str) -> pd.DataFrame:
+    df = yf.download(
+        ticker,
+        period=period,
+        interval="1d",
+        auto_adjust=True,
+        progress=False,
+        threads=False,
+    )
+    if df is None or df.empty:
+        raise RuntimeError(f"{ticker} 일봉 데이터를 불러오지 못했습니다.")
+
+    if hasattr(df.columns, "nlevels") and df.columns.nlevels > 1:
+        df.columns = df.columns.get_level_values(0)
+
+    df = df[["Open", "High", "Low", "Close"]].dropna().copy()
+    df = df.sort_index()
+    df = df[~df.index.duplicated(keep="last")]
+    return df
+
+
+def attach_wilder_atr(raw_df: pd.DataFrame, atr_period: int) -> pd.DataFrame:
+    df = raw_df.copy()
+    highs = df["High"].astype(float).tolist()
+    lows = df["Low"].astype(float).tolist()
+    closes = df["Close"].astype(float).tolist()
+
+    trs = [float("nan")]
+    for i in range(1, len(closes)):
+        tr = max(
+            highs[i] - lows[i],
+            abs(highs[i] - closes[i - 1]),
+            abs(lows[i] - closes[i - 1]),
+        )
+        trs.append(tr)
+
+    atr_series = [float("nan")] * len(closes)
+    if len(closes) > atr_period:
+        first_atr = sum(trs[1 : atr_period + 1]) / float(atr_period)
+        atr_series[atr_period] = first_atr
+        curr_atr = first_atr
+        for i in range(atr_period + 1, len(closes)):
+            curr_atr = (curr_atr * (atr_period - 1) + trs[i]) / float(atr_period)
+            atr_series[i] = curr_atr
+
+    df["ATR"] = atr_series
+    df = df.dropna(subset=["ATR"]).copy()
+    return df
+
+
+def compute_order_plan(
+    baseline_b: float,
+    shares_n: int,
+    cash_c: float,
+    ref_close: float,
+    ref_atr: float,
+    cfg: dict,
+    mode: str,
+) -> dict[str, float | int]:
+    buy_mult = float(cfg["buy_atr_mult"])
+    sell_mult = float(cfg["sell_atr_mult"])
+    mult_m = float(cfg["multiplier_m"])
+
+    effective_baseline = float(cfg["baseline_target"]) if mode == "constant" else baseline_b
+    e_price = (effective_baseline / shares_n) if shares_n > 0 else 0.0
+
+    buy_limit = round(max(0.01, e_price - (buy_mult * ref_atr)), 2)
+    sell_limit = round(e_price + (sell_mult * ref_atr), 2)
+
+    atr_pct = (ref_atr / ref_close) if ref_close > 0 else 0.0
+    tx_size = round(effective_baseline * atr_pct * mult_m, 2)
+
+    raw_buy_qty = int(math.floor(tx_size / buy_limit)) if buy_limit > 0 else 0
+    max_affordable_qty = int(math.floor(cash_c / buy_limit)) if buy_limit > 0 else 0
+    buy_qty = min(raw_buy_qty, max_affordable_qty)
+
+    sell_qty = (
+        min(int(shares_n), int(math.floor(tx_size / sell_limit)))
+        if (sell_limit > 0 and shares_n > 0)
+        else 0
+    )
+
+    return {
+        "effective_baseline": round(effective_baseline, 2),
+        "e_price": round(e_price, 2),
+        "tx_size": tx_size,
+        "buy_limit": buy_limit,
+        "sell_limit": sell_limit,
+        "buy_qty": buy_qty,
+        "sell_qty": sell_qty,
+    }
+
+
+def simulate_combo(
+    df: pd.DataFrame,
+    state: dict,
+    cfg: dict,
+    atr_period: int,
+    mode: str,
+    mode_label: str,
+) -> dict[str, object]:
+    raise_pct = float(cfg.get("b_raise_pct", DEFAULT_B_RAISE_PCT))
+    raise_trigger = 1 if mode == "every_buy" else 3
+
+    b = float(cfg["baseline_target"]) if mode == "constant" else float(state["baseline_b"])
+    n = int(state["shares_n"])
+    init_c = float(state["operating_cash_c"])
+    c = init_c
+
+    buy_fills = 0
+    sell_fills = 0
+    consecutive_buys = 0
+    b_raises = 0
+
+    init_asset = c + (n * float(df["Close"].iloc[0]))
+    peak_asset = init_asset
+    max_asset = init_asset
+    min_asset = init_asset
+    min_cash = c
+    max_dd_pct = 0.0
+
+    for i in range(1, len(df)):
+        prev_close = float(df["Close"].iloc[i - 1])
+        prev_atr = float(df["ATR"].iloc[i - 1])
+        day_close = float(df["Close"].iloc[i])
+
+        if n > 0 and prev_close > 0 and prev_atr > 0:
+            plan = compute_order_plan(
+                baseline_b=b,
+                shares_n=n,
+                cash_c=c,
+                ref_close=prev_close,
+                ref_atr=prev_atr,
+                cfg=cfg,
+                mode=mode,
+            )
+            buy_limit = float(plan["buy_limit"])
+            sell_limit = float(plan["sell_limit"])
+            buy_qty = int(plan["buy_qty"])
+            sell_qty = int(plan["sell_qty"])
+
+            if buy_qty > 0 and day_close <= buy_limit:
+                buy_exec_price = min(buy_limit, day_close)
+                actual_buy_value = round(buy_qty * buy_exec_price, 2)
+                if actual_buy_value <= c:
+                    c = round(c - actual_buy_value, 2)
+                    n = int(n + buy_qty)
+                    buy_fills += 1
+                    consecutive_buys += 1
+
+                    # 저자 철학: 매수 체결이 3회 연속 누적될 때 기준선(B)을 10% 상향하고 카운트 초기화
+                    if mode in ("every_buy", "streak_3_buy") and consecutive_buys >= raise_trigger:
+                        b = round(b * (1.0 + raise_pct), 2)
+                        consecutive_buys = 0
+                        b_raises += 1
+
+            elif sell_qty > 0 and day_close >= sell_limit:
+                sell_exec_price = max(sell_limit, day_close)
+                actual_sell_value = round(sell_qty * sell_exec_price, 2)
+                health_before = min(1.0, max(0.0, c / b)) if b > 0 else 0.0
+                income = actual_sell_value * 0.50 * health_before if health_before >= 0.50 else 0.0
+                retained = max(0.0, actual_sell_value - income)
+                c = round(c + retained, 2)
+                n = int(n - sell_qty)
+                sell_fills += 1
+                consecutive_buys = 0
+
+        min_cash = min(min_cash, c)
+        curr_asset = c + (n * day_close)
+        max_asset = max(max_asset, curr_asset)
+        min_asset = min(min_asset, curr_asset)
+        if curr_asset > peak_asset:
+            peak_asset = curr_asset
+        if peak_asset > 0:
+            dd_pct = ((peak_asset - curr_asset) / peak_asset) * 100.0
+            if dd_pct > max_dd_pct:
+                max_dd_pct = dd_pct
+
+    final_close = float(df["Close"].iloc[-1])
+    total_asset = round(c + (n * final_close), 2)
+    health_ratio = min(1.0, max(0.0, c / b)) if b > 0 else 0.0
+    health_pct = round(health_ratio * 100.0, 1)
+
+    # 저자 철학 기반 철학점수(Philosophy Score):
+    # - 자산 성장 지수: (총자산 / 초기총자산) * 100
+    # - 현금건강도(H) 가산: health_pct * 0.30 (현금건강도 중시)
+    # - 최저현금 유지율 가산: min(1.0, min_cash / max(1.0, init_c)) * 20 (현금 여력 방어)
+    # - 최대낙폭(MDD) 감점: max_dd_pct * 0.60 (낙폭 리스크 제어)
+    asset_index = (total_asset / max(1.0, init_asset)) * 100.0
+    cash_floor_ratio = min(1.0, max(0.0, min_cash / max(1.0, init_c)))
+    philosophy_score = round(
+        asset_index + (health_pct * 0.30) + (cash_floor_ratio * 20.0) - (max_dd_pct * 0.60),
+        2,
+    )
+
+    latest_atr = float(df["ATR"].iloc[-1])
+    next_plan = compute_order_plan(
+        baseline_b=b,
+        shares_n=n,
+        cash_c=c,
+        ref_close=final_close,
+        ref_atr=latest_atr,
+        cfg=cfg,
+        mode=mode,
+    )
+
+    return {
+        "combo_title": f"ATR{atr_period} | {mode_label}",
+        "atr_period": atr_period,
+        "mode": mode,
+        "buy_fills": buy_fills,
+        "sell_fills": sell_fills,
+        "b_raises": b_raises,
+        "final_b": round(b, 2),
+        "final_n": int(n),
+        "final_c": round(c, 2),
+        "health_pct": health_pct,
+        "total_asset": total_asset,
+        "min_cash": round(min_cash, 2),
+        "min_asset": round(min_asset, 2),
+        "max_asset": round(max_asset, 2),
+        "max_dd_pct": round(max_dd_pct, 2),
+        "philosophy_score": philosophy_score,
+        "next_e": next_plan["e_price"],
+        "next_buy_limit": next_plan["buy_limit"],
+        "next_sell_limit": next_plan["sell_limit"],
+    }
+
+
+def main() -> None:
+    state, cfg = load_state_and_config()
+    raw_df = fetch_raw_ohlc(
+        ticker=str(cfg["ticker"]),
+        period=str(cfg["lookback_period"]),
+    )
+
+    modes = [
+        ("고정 기준선 (Constant B)", "constant"),
+        ("매수마다 +10% 상향 (Every Buy)", "every_buy"),
+        ("3연속 매수 시 +10% 상향 (3-Buy Streak)", "streak_3_buy"),
+    ]
+
+    results: list[dict[str, object]] = []
+    for atr_period in COMPARE_ATR_PERIODS:
+        df_atr = attach_wilder_atr(raw_df, atr_period=atr_period)
+        for mode_label, mode_key in modes:
+            res = simulate_combo(
+                df=df_atr,
+                state=state,
+                cfg=cfg,
+                atr_period=atr_period,
+                mode=mode_key,
+                mode_label=mode_label,
+            )
+            res["start_date"] = df_atr.index[0].date()
+            res["end_date"] = df_atr.index[-1].date()
+            res["bars"] = len(df_atr)
+            results.append(res)
+
+    best_score = max(float(r["philosophy_score"]) for r in results)
+    best_asset = max(float(r["total_asset"]) for r in results)
+
+    print(
+        f"[{cfg['ticker']}] 저자 철학 반영 ATR(20 vs 14) × 기준선 3종 비교 ({cfg['execution_mode']}, 기간: {cfg['lookback_period']})"
+    )
+    print(
+        "철학점수 기준: 자산지수(총자산/초기자산×100) + 현금건강도(H)×0.30 + 최저현금유지율×20 - 최대낙폭(MDD%)×0.60"
+    )
+    print("=" * 108)
+
+    for r in results:
+        is_best_score = float(r["philosophy_score"]) == best_score
+        is_best_asset = float(r["total_asset"]) == best_asset
+
+        badges: list[str] = []
+        if is_best_score:
+            badges.append("★ TOP PICK (저자 철학점수)")
+        if is_best_asset:
+            badges.append("◆ 최고총자산")
+        badge_str = f"  [{' / '.join(badges)}]" if badges else ""
+
+        print(
+            f"▶ {r['combo_title']} ({r['start_date']} ~ {r['end_date']}, {r['bars']}거래일)"
+            f" | 철학점수: {r['philosophy_score']:,.2f}{badge_str}"
+        )
+        print(
+            f"  체결: 매수 {r['buy_fills']}회 | 매도 {r['sell_fills']}회 | B상향 {r['b_raises']}회"
+            f" | 최종 B: ${r['final_b']:,.2f}"
+        )
+        print(
+            f"  마감: 수량 {r['final_n']:,}주 | 운영현금 ${r['final_c']:,.2f}"
+            f" | 현금건강도 {r['health_pct']}% | 총자산 ${r['total_asset']:,.2f}"
+        )
+        print(
+            f"  리스크: 최대낙폭(MDD) {r['max_dd_pct']:.2f}% | 최저현금 ${r['min_cash']:,.2f}"
+            f" | 총자산 ${r['min_asset']:,.2f} ~ ${r['max_asset']:,.2f}"
+        )
+        print(
+            f"  직후 기준가: E=${r['next_e']:,.2f} | 매수 ${r['next_buy_limit']:,.2f} / 매도 ${r['next_sell_limit']:,.2f}"
+        )
+        print("-" * 108)
+
+
+if __name__ == "__main__":
+    main()
