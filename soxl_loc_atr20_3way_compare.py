@@ -18,7 +18,7 @@ COMPARE_ATR_PERIODS = (20, 14)
 EXECUTION_MODE = "LOC"
 DEFAULT_B_RAISE_PCT = 0.10
 
-# 조정된 하이브리드 테스트 기본값
+# 하이브리드 디테일 기본값
 DEFAULT_HYBRID_KEEP_RAISED_B = True   # True: 상향된 B 유지, False: 매도 체결 시 고정 기준선(baseline_target)으로 복귀
 DEFAULT_HYBRID_MIN_HEALTH = 0.50      # 현금건강도(C/B) 50% 미만이면 B 상향 보류 (0.0이면 미적용)
 DEFAULT_HYBRID_MAX_RAISES = 5         # 0이면 무제한, 양수면 최대 상향 횟수 제한
@@ -393,7 +393,7 @@ def main() -> None:
         ("고정 기준선 (Constant B)", "constant"),
         ("매수마다 +10% 상향 (Every Buy)", "every_buy"),
         ("3연속 매수 시 +10% 상향 (3-Buy Streak)", "streak_3_buy"),
-        ("하이브리드 3연속 시그널 (Hybrid 3-Buy)", "hybrid_3buy"),
+        ("고정B + 3연속매수(+10%) (Hybrid)", "hybrid_3buy"),
     ]
 
     results: list[dict[str, object]] = []
