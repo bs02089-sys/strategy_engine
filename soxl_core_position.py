@@ -47,10 +47,14 @@ def load_state_and_config(path: Path = STATE_FILE_PATH) -> tuple[dict, dict, str
     with path.open("r", encoding="utf-8") as f:
         raw = json.load(f)
 
+    raw_baseline = raw.get("baseline", raw.get("baseline_b"))
+    raw_shares = raw.get("shares", raw.get("shares_n"))
+    raw_cash = raw.get("operating_cash", raw.get("operating_cash_c"))
+
     state = {
-        "baseline_b": float(raw["baseline_b"]),
-        "shares_n": float(raw["shares_n"]),
-        "operating_cash_c": float(raw["operating_cash_c"]),
+        "baseline_b": float(raw_baseline),
+        "shares_n": int(float(raw_shares)),
+        "operating_cash_c": float(raw_cash),
         "last_snapshot": raw.get("last_snapshot", {}),
     }
 
@@ -151,7 +155,7 @@ def fetch_soxl_data(ticker: str, period: str, atr_period: int) -> pd.DataFrame:
 
 def compute_order_plan(
     baseline_b: float,
-    shares_n: float,
+    shares_n: int,
     cash_c: float,
     ref_close: float,
     ref_atr: float,
@@ -178,7 +182,7 @@ def compute_order_plan(
     buy_order_value = round(buy_qty * buy_limit, 2)
 
     sell_qty = (
-        min(int(math.floor(shares_n)), int(math.floor(tx_size / sell_limit)))
+        min(int(shares_n), int(math.floor(tx_size / sell_limit)))
         if (sell_limit > 0 and shares_n > 0)
         else 0
     )
@@ -203,7 +207,7 @@ def simulate_backtest(df: pd.DataFrame, state: dict, cfg: dict) -> dict[str, flo
     base_target = float(cfg["baseline_target"])
 
     b = base_target if use_const else float(state["baseline_b"])
-    n = float(state["shares_n"])
+    n = int(state["shares_n"])
     c = float(state["operating_cash_c"])
 
     buy_fills = 0
@@ -238,7 +242,7 @@ def simulate_backtest(df: pd.DataFrame, state: dict, cfg: dict) -> dict[str, flo
                 if not use_const:
                     b = round(b + (actual_buy_value * 0.10), 2)
                 c = round(c - actual_buy_value, 2)
-                n = round(n + buy_qty, 4)
+                n = int(n + buy_qty)
                 buy_fills += 1
 
         elif sell_qty > 0 and day_close >= sell_limit:
@@ -248,7 +252,7 @@ def simulate_backtest(df: pd.DataFrame, state: dict, cfg: dict) -> dict[str, flo
             income = actual_sell_value * 0.50 * health_before if health_before >= 0.50 else 0.0
             retained = max(0.0, actual_sell_value - income)
             c = round(c + retained, 2)
-            n = round(n - sell_qty, 4)
+            n = int(n - sell_qty)
             sell_fills += 1
 
     final_close = float(df["Close"].iloc[-1])
@@ -258,7 +262,7 @@ def simulate_backtest(df: pd.DataFrame, state: dict, cfg: dict) -> dict[str, flo
     return {
         "buy_fills": buy_fills,
         "sell_fills": sell_fills,
-        "final_n": round(n, 4),
+        "final_n": int(n),
         "final_c": round(c, 2),
         "final_b": round(b, 2),
         "health_pct": health_pct,
@@ -282,10 +286,10 @@ def build_report_text(
         f"최근 종가: ${latest_close:,.2f} | {cfg['atr_period']}일 ATR: ${latest_atr:,.2f} ({today_plan['atr_pct_display']}%)",
         f"기준선(Baseline): ${today_plan['effective_baseline']:,.2f} (고정={cfg['use_constant_baseline']}) | 균형가격(E): ${today_plan['e_price']:,.2f} | 승수(M): {cfg['multiplier_m']} | Transaction Size: ${today_plan['tx_size']:,.2f}",
         "-" * 72,
-        f"매수 LOC 기준가 (-{cfg['buy_atr_mult']}×ATR): ${today_plan['buy_limit']:,.2f} -> 주문 {today_plan['buy_qty']}주 (${today_plan['buy_order_value']:,.2f})",
-        f"매도 LOC 기준가 (+{cfg['sell_atr_mult']}×ATR): ${today_plan['sell_limit']:,.2f} -> 주문 {today_plan['sell_qty']}주 (${today_plan['sell_order_value']:,.2f})",
+        f"매수 LOC 기준가 (-{cfg['buy_atr_mult']}×ATR): ${today_plan['buy_limit']:,.2f} -> 주문 {today_plan['buy_qty']:,}주 (${today_plan['buy_order_value']:,.2f})",
+        f"매도 LOC 기준가 (+{cfg['sell_atr_mult']}×ATR): ${today_plan['sell_limit']:,.2f} -> 주문 {today_plan['sell_qty']:,}주 (${today_plan['sell_order_value']:,.2f})",
         "-" * 72,
-        f"[시뮬레이션·{cfg['execution_mode']}] 매수체결: {sim['buy_fills']}회 | 매도체결: {sim['sell_fills']}회 | 수량: {sim['final_n']} | 운영현금: ${sim['final_c']:,.2f} | 현금건강도(H): {sim['health_pct']}% | 총자산: ${sim['total_asset']:,.2f}",
+        f"[시뮬레이션·{cfg['execution_mode']}] 매수체결: {sim['buy_fills']}회 | 매도체결: {sim['sell_fills']}회 | 수량: {sim['final_n']:,} | 운영현금: ${sim['final_c']:,.2f} | 현금건강도(H): {sim['health_pct']}% | 총자산: ${sim['total_asset']:,.2f}",
     ]
     return "\n".join(lines)
 
@@ -321,9 +325,9 @@ def main() -> None:
         f"• 종가: ${latest_close:,.2f} | {cfg['atr_period']}일 ATR: ${latest_atr:,.2f} ({today_plan['atr_pct_display']}%)\n"
         f"• 기준선(Baseline): ${today_plan['effective_baseline']:,.2f} (고정={cfg['use_constant_baseline']}) | 균형가격(E): ${today_plan['e_price']:,.2f}\n"
         f"• 승수(M): {cfg['multiplier_m']} | Transaction Size: ${today_plan['tx_size']:,.2f}\n"
-        f"• 🟢 **매수 LOC 기준가 (-{cfg['buy_atr_mult']}×ATR)**: ${today_plan['buy_limit']:,.2f} -> {today_plan['buy_qty']}주 (${today_plan['buy_order_value']:,.2f})\n"
-        f"• 🔴 **매도 LOC 기준가 (+{cfg['sell_atr_mult']}×ATR)**: ${today_plan['sell_limit']:,.2f} -> {today_plan['sell_qty']}주 (${today_plan['sell_order_value']:,.2f})\n"
-        f"• 시뮬레이션({cfg['execution_mode']}): 매수 {sim['buy_fills']}회 / 매도 {sim['sell_fills']}회 | 수량 {sim['final_n']} | 운영현금 ${sim['final_c']:,.2f} | H {sim['health_pct']}% | 총자산 ${sim['total_asset']:,.2f}"
+        f"• 🟢 **매수 LOC 기준가 (-{cfg['buy_atr_mult']}×ATR)**: ${today_plan['buy_limit']:,.2f} -> {today_plan['buy_qty']:,}주 (${today_plan['buy_order_value']:,.2f})\n"
+        f"• 🔴 **매도 LOC 기준가 (+{cfg['sell_atr_mult']}×ATR)**: ${today_plan['sell_limit']:,.2f} -> {today_plan['sell_qty']:,}주 (${today_plan['sell_order_value']:,.2f})\n"
+        f"• 시뮬레이션({cfg['execution_mode']}): 매수 {sim['buy_fills']}회 / 매도 {sim['sell_fills']}회 | 수량 {sim['final_n']:,} | 운영현금 ${sim['final_c']:,.2f} | H {sim['health_pct']}% | 총자산 ${sim['total_asset']:,.2f}"
     )
     send_discord_notification(discord_webhook, discord_msg)
 
