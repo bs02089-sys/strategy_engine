@@ -18,6 +18,11 @@ COMPARE_ATR_PERIODS = (20, 14)
 EXECUTION_MODE = "LOC"
 DEFAULT_B_RAISE_PCT = 0.10
 
+# 조정된 하이브리드 테스트 기본값
+DEFAULT_HYBRID_KEEP_RAISED_B = True   # True: 상향된 B 유지, False: 매도 체결 시 고정 기준선(baseline_target)으로 복귀
+DEFAULT_HYBRID_MIN_HEALTH = 0.50      # 현금건강도(C/B) 50% 미만이면 B 상향 보류 (0.0이면 미적용)
+DEFAULT_HYBRID_MAX_RAISES = 5         # 0이면 무제한, 양수면 최대 상향 횟수 제한
+
 
 def _clamp(val: float, low: float, high: float) -> float:
     return max(low, min(high, val))
@@ -79,6 +84,15 @@ def load_state_and_config(path: Path = STATE_FILE_PATH) -> tuple[dict, dict]:
         "multiplier_m": float(opt_target["multiplier_m"]),
         "baseline_target": float(opt_target["baseline_target"]),
         "b_raise_pct": float(opt_target.get("b_raise_pct", DEFAULT_B_RAISE_PCT)),
+        "hybrid_keep_raised_b": bool(
+            opt_target.get("hybrid_keep_raised_b", DEFAULT_HYBRID_KEEP_RAISED_B)
+        ),
+        "hybrid_min_health": float(
+            opt_target.get("hybrid_min_health", DEFAULT_HYBRID_MIN_HEALTH)
+        ),
+        "hybrid_max_raises": int(
+            opt_target.get("hybrid_max_raises", DEFAULT_HYBRID_MAX_RAISES)
+        ),
     }
     return state, cfg
 
@@ -176,6 +190,48 @@ def compute_order_plan(
     }
 
 
+def apply_baseline_update_after_fill(
+    mode: str,
+    b: float,
+    c: float,
+    base_target_b: float,
+    consecutive_buys: int,
+    b_raises: int,
+    event: str,
+    cfg: dict,
+) -> tuple[float, int, int, int]:
+    raise_pct = float(cfg.get("b_raise_pct", DEFAULT_B_RAISE_PCT))
+    keep_raised = bool(cfg.get("hybrid_keep_raised_b", DEFAULT_HYBRID_KEEP_RAISED_B))
+    min_health = float(cfg.get("hybrid_min_health", DEFAULT_HYBRID_MIN_HEALTH))
+    max_raises = int(cfg.get("hybrid_max_raises", DEFAULT_HYBRID_MAX_RAISES))
+    signal_count = 0
+
+    if event == "buy":
+        consecutive_buys += 1
+        if mode == "every_buy":
+            b = round(b * (1.0 + raise_pct), 2)
+            consecutive_buys = 0
+            b_raises += 1
+            signal_count = 1
+        elif mode in ("streak_3_buy", "hybrid_3buy") and consecutive_buys >= 3:
+            curr_health = (c / b) if b > 0 else 0.0
+            can_raise_by_count = (max_raises <= 0) or (b_raises < max_raises)
+            can_raise_by_health = (mode != "hybrid_3buy") or (curr_health >= min_health)
+
+            if can_raise_by_count and can_raise_by_health:
+                b = round(b * (1.0 + raise_pct), 2)
+                b_raises += 1
+                signal_count = 1
+            consecutive_buys = 0
+
+    elif event == "sell":
+        consecutive_buys = 0
+        if mode == "hybrid_3buy" and not keep_raised:
+            b = round(base_target_b, 2)
+
+    return b, consecutive_buys, b_raises, signal_count
+
+
 def simulate_combo(
     df: pd.DataFrame,
     state: dict,
@@ -184,10 +240,12 @@ def simulate_combo(
     mode: str,
     mode_label: str,
 ) -> dict[str, object]:
-    raise_pct = float(cfg.get("b_raise_pct", DEFAULT_B_RAISE_PCT))
-    raise_trigger = 1 if mode == "every_buy" else 3
+    base_target_b = float(cfg["baseline_target"])
+    if mode in ("constant", "hybrid_3buy"):
+        b = base_target_b
+    else:
+        b = float(state["baseline_b"])
 
-    b = float(cfg["baseline_target"]) if mode == "constant" else float(state["baseline_b"])
     n = int(state["shares_n"])
     init_c = float(state["operating_cash_c"])
     c = init_c
@@ -196,6 +254,7 @@ def simulate_combo(
     sell_fills = 0
     consecutive_buys = 0
     b_raises = 0
+    streak_signals = 0
 
     init_asset = c + (n * float(df["Close"].iloc[0]))
     peak_asset = init_asset
@@ -231,12 +290,17 @@ def simulate_combo(
                     c = round(c - actual_buy_value, 2)
                     n = int(n + buy_qty)
                     buy_fills += 1
-                    consecutive_buys += 1
-
-                    if mode in ("every_buy", "streak_3_buy") and consecutive_buys >= raise_trigger:
-                        b = round(b * (1.0 + raise_pct), 2)
-                        consecutive_buys = 0
-                        b_raises += 1
+                    b, consecutive_buys, b_raises, sig = apply_baseline_update_after_fill(
+                        mode=mode,
+                        b=b,
+                        c=c,
+                        base_target_b=base_target_b,
+                        consecutive_buys=consecutive_buys,
+                        b_raises=b_raises,
+                        event="buy",
+                        cfg=cfg,
+                    )
+                    streak_signals += sig
 
             elif sell_qty > 0 and day_close >= sell_limit:
                 sell_exec_price = max(sell_limit, day_close)
@@ -247,7 +311,17 @@ def simulate_combo(
                 c = round(c + retained, 2)
                 n = int(n - sell_qty)
                 sell_fills += 1
-                consecutive_buys = 0
+                b, consecutive_buys, b_raises, sig = apply_baseline_update_after_fill(
+                    mode=mode,
+                    b=b,
+                    c=c,
+                    base_target_b=base_target_b,
+                    consecutive_buys=consecutive_buys,
+                    b_raises=b_raises,
+                    event="sell",
+                    cfg=cfg,
+                )
+                streak_signals += sig
 
         min_cash = min(min_cash, c)
         curr_asset = c + (n * day_close)
@@ -265,11 +339,6 @@ def simulate_combo(
     health_ratio = _clamp(c / b, 0.0, 1.0) if b > 0 else 0.0
     health_pct = round(health_ratio * 100.0, 1)
 
-    # 100점 만점 철학점수 계산 (총 100점):
-    # - 자산 성과(최대 45점): 총자산/초기자산 비율을 0.5x~2.0x 구간으로 정규화
-    # - 현금건강도 H(최대 20점): health_ratio * 20
-    # - 최저현금 방어력(최대 15점): clamp(min_cash / init_c, 0, 1) * 15
-    # - 낙폭 방어력(최대 20점): (1 - clamp(max_dd_pct / 100, 0, 1)) * 20
     asset_ratio = total_asset / max(1.0, init_asset)
     asset_pts = _clamp((asset_ratio - 0.5) / 1.5, 0.0, 1.0) * 45.0
     health_pts = health_ratio * 20.0
@@ -296,6 +365,7 @@ def simulate_combo(
         "buy_fills": buy_fills,
         "sell_fills": sell_fills,
         "b_raises": b_raises,
+        "streak_signals": streak_signals,
         "final_b": round(b, 2),
         "final_n": int(n),
         "final_c": round(c, 2),
@@ -323,6 +393,7 @@ def main() -> None:
         ("고정 기준선 (Constant B)", "constant"),
         ("매수마다 +10% 상향 (Every Buy)", "every_buy"),
         ("3연속 매수 시 +10% 상향 (3-Buy Streak)", "streak_3_buy"),
+        ("하이브리드 3연속 시그널 (Hybrid 3-Buy)", "hybrid_3buy"),
     ]
 
     results: list[dict[str, object]] = []
@@ -346,12 +417,15 @@ def main() -> None:
     best_asset = max(float(r["total_asset"]) for r in results)
 
     print(
-        f"[{cfg['ticker']}] 저자 철학 반영 ATR(20 vs 14) × 기준선 3종 비교 ({cfg['execution_mode']}, 기간: {cfg['lookback_period']})"
+        f"[{cfg['ticker']}] 저자 철학 반영 ATR(20 vs 14) × 기준선 4종(하이브리드 조정 테스트) 비교 ({cfg['execution_mode']}, 기간: {cfg['lookback_period']})"
     )
     print(
         "철학점수(100점 만점): 자산성과(45점) + 현금건강도(20점) + 최저현금방어(15점) + 낙폭방어(20점)"
     )
-    print("=" * 108)
+    print(
+        f"하이브리드 설정: 상향유지={cfg['hybrid_keep_raised_b']} | 최소현금건강도={cfg['hybrid_min_health']*100:.0f}% | 최대상향={cfg['hybrid_max_raises'] or '무제한'}"
+    )
+    print("=" * 112)
 
     for r in results:
         is_best_score = float(r["philosophy_score"]) == best_score
@@ -369,7 +443,7 @@ def main() -> None:
             f" | 철학점수: {r['philosophy_score']:.2f}/100{badge_str}"
         )
         print(
-            f"  체결: 매수 {r['buy_fills']}회 | 매도 {r['sell_fills']}회 | B상향 {r['b_raises']}회"
+            f"  체결: 매수 {r['buy_fills']}회 | 매도 {r['sell_fills']}회 | B상향 {r['b_raises']}회 (시그널 {r['streak_signals']}회)"
             f" | 최종 B: ${r['final_b']:,.2f}"
         )
         print(
@@ -383,7 +457,7 @@ def main() -> None:
         print(
             f"  직후 기준가: E=${r['next_e']:,.2f} | 매수 ${r['next_buy_limit']:,.2f} / 매도 ${r['next_sell_limit']:,.2f}"
         )
-        print("-" * 108)
+        print("-" * 112)
 
 
 if __name__ == "__main__":
