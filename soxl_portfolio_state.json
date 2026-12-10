@@ -1,13 +1,13 @@
 {
   "_comment": "SOXL 코어 포지션 상태 및 ATR/포지션 사이징 설정",
-  "baseline_b": 10000.0,
-  "shares_n": 200.0,
-  "operating_cash_c": 10000.0,
+  "baseline": 10000.0,
+  "shares": 200,
+  "operating_cash": 10000.0,
   "discord_webhook": "",
   "last_snapshot": {
     "date": null,
     "close": null,
-    "atr14": null,
+    "atr20": null,
     "e_price": null,
     "buy_limit": null,
     "sell_limit": null
@@ -16,7 +16,7 @@
     "ticker": "SOXL",
     "lookback_period": "2y",
     "_restore_after_reply_note": "2년 워크 포워드 및 시작 시점 검증 완료 후, 본인 운용 및 1년 뒤 재평가 목적에 맞춰 lookback_period를 다시 '2y'로 복원할 것",
-    "atr_period": 14,
+    "atr_period": 20,
     ">>>_REVIEW_AFTER_1Y_OPTIMIZATION_<<<": {
       "_todo": "1년 뒤(내년 연말) 검증 파일 실행 결과에 따라 아래 승수/옵션 수정 여부 검토",
       "buy_atr_mult": 3.0,
