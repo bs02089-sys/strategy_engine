@@ -23,6 +23,12 @@ DEFAULT_HYBRID_KEEP_RAISED_B = True   # True: 상향된 B 유지, False: 매도 
 DEFAULT_HYBRID_MIN_HEALTH = 0.50      # 현금건강도(C/B) 50% 미만이면 B 상향 보류 (0.0이면 미적용)
 DEFAULT_HYBRID_MAX_RAISES = 5         # 0이면 무제한, 양수면 최대 상향 횟수 제한
 
+# 가중균등 점수 배점 (4개 항목 각 25점씩 총 100점)
+WEIGHT_MDD_DEFENSE = 25.0
+WEIGHT_FINAL_ASSET = 25.0
+WEIGHT_CASH_HEALTH = 25.0
+WEIGHT_MIN_CASH = 25.0
+
 
 def _clamp(val: float, low: float, high: float) -> float:
     return max(low, min(high, val))
@@ -339,13 +345,18 @@ def simulate_combo(
     health_ratio = _clamp(c / b, 0.0, 1.0) if b > 0 else 0.0
     health_pct = round(health_ratio * 100.0, 1)
 
+    # 100점 만점 가중균등 점수 계산 (4개 항목 각 25점):
+    # - MDD 방어력 (25점)
+    # - 최종 자산 성과 (25점)
+    # - 현금건강도 H (25점)
+    # - 최저현금 방어력 (25점)
+    dd_pts = (1.0 - _clamp(max_dd_pct / 100.0, 0.0, 1.0)) * WEIGHT_MDD_DEFENSE
     asset_ratio = total_asset / max(1.0, init_asset)
-    asset_pts = _clamp((asset_ratio - 0.5) / 1.5, 0.0, 1.0) * 45.0
-    health_pts = health_ratio * 20.0
-    cash_pts = _clamp(min_cash / max(1.0, init_c), 0.0, 1.0) * 15.0
-    dd_pts = (1.0 - _clamp(max_dd_pct / 100.0, 0.0, 1.0)) * 20.0
+    asset_pts = _clamp((asset_ratio - 0.5) / 1.5, 0.0, 1.0) * WEIGHT_FINAL_ASSET
+    health_pts = health_ratio * WEIGHT_CASH_HEALTH
+    cash_pts = _clamp(min_cash / max(1.0, init_c), 0.0, 1.0) * WEIGHT_MIN_CASH
 
-    philosophy_score = round(_clamp(asset_pts + health_pts + cash_pts + dd_pts, 0.0, 100.0), 2)
+    philosophy_score = round(_clamp(dd_pts + asset_pts + health_pts + cash_pts, 0.0, 100.0), 2)
 
     latest_atr = float(df["ATR"].iloc[-1])
     next_plan = compute_order_plan(
@@ -417,10 +428,10 @@ def main() -> None:
     best_asset = max(float(r["total_asset"]) for r in results)
 
     print(
-        f"[{cfg['ticker']}] 저자 철학 반영 ATR(20 vs 14) × 기준선 4종(하이브리드 조정 테스트) 비교 ({cfg['execution_mode']}, 기간: {cfg['lookback_period']})"
+        f"[{cfg['ticker']}] 가중균등(각 25점) 반영 ATR(20 vs 14) × 기준선 4종 비교 ({cfg['execution_mode']}, 기간: {cfg['lookback_period']})"
     )
     print(
-        "철학점수(100점 만점): 자산성과(45점) + 현금건강도(20점) + 최저현금방어(15점) + 낙폭방어(20점)"
+        f"균등점수(100점 만점): MDD방어({WEIGHT_MDD_DEFENSE:.0f}점) + 최종자산({WEIGHT_FINAL_ASSET:.0f}점) + 현금건강도({WEIGHT_CASH_HEALTH:.0f}점) + 최저현금({WEIGHT_MIN_CASH:.0f}점)"
     )
     print(
         f"하이브리드 설정: 상향유지={cfg['hybrid_keep_raised_b']} | 최소현금건강도={cfg['hybrid_min_health']*100:.0f}% | 최대상향={cfg['hybrid_max_raises'] or '무제한'}"
@@ -433,14 +444,14 @@ def main() -> None:
 
         badges: list[str] = []
         if is_best_score:
-            badges.append("★ TOP PICK (철학점수/100)")
+            badges.append("★ TOP PICK (균등점수/100)")
         if is_best_asset:
-            badges.append("◆ 최고총자산")
+            badges.append("◆ 최고최종자산")
         badge_str = f"  [{' / '.join(badges)}]" if badges else ""
 
         print(
             f"▶ {r['combo_title']} ({r['start_date']} ~ {r['end_date']}, {r['bars']}거래일)"
-            f" | 철학점수: {r['philosophy_score']:.2f}/100{badge_str}"
+            f" | 점수: {r['philosophy_score']:.2f}/100{badge_str}"
         )
         print(
             f"  체결: 매수 {r['buy_fills']}회 | 매도 {r['sell_fills']}회 | B상향 {r['b_raises']}회 (시그널 {r['streak_signals']}회)"
@@ -448,7 +459,7 @@ def main() -> None:
         )
         print(
             f"  마감: 수량 {r['final_n']:,}주 | 운영현금 ${r['final_c']:,.2f}"
-            f" | 현금건강도 {r['health_pct']}% | 총자산 ${r['total_asset']:,.2f}"
+            f" | 현금건강도 {r['health_pct']}% | 최종자산 ${r['total_asset']:,.2f}"
         )
         print(
             f"  리스크: 최대낙폭(MDD) {r['max_dd_pct']:.2f}% | 최저현금 ${r['min_cash']:,.2f}"
