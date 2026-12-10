@@ -279,13 +279,13 @@ def build_report_text(
 
     lines = [
         f"[{cfg['ticker']}] 기간: {start_date} ~ {latest_date} ({len(df)}거래일, {cfg['lookback_period']}) | 체결기준: {cfg['execution_mode']}",
-        f"최근 종가: ${latest_close:.2f} | {cfg['atr_period']}일 ATR: ${latest_atr:.2f} ({today_plan['atr_pct_display']}%)",
-        f"기준선(Baseline): ${today_plan['effective_baseline']:,.2f} (고정={cfg['use_constant_baseline']}) | 균형가격(E): ${today_plan['e_price']:.2f} | 승수(M): {cfg['multiplier_m']} | Transaction Size: ${today_plan['tx_size']:.2f}",
+        f"최근 종가: ${latest_close:,.2f} | {cfg['atr_period']}일 ATR: ${latest_atr:,.2f} ({today_plan['atr_pct_display']}%)",
+        f"기준선(Baseline): ${today_plan['effective_baseline']:,.2f} (고정={cfg['use_constant_baseline']}) | 균형가격(E): ${today_plan['e_price']:,.2f} | 승수(M): {cfg['multiplier_m']} | Transaction Size: ${today_plan['tx_size']:,.2f}",
         "-" * 72,
-        f"매수 LOC 기준가 (-{cfg['buy_atr_mult']}×ATR): ${today_plan['buy_limit']:.2f} -> 주문 {today_plan['buy_qty']}주 (${today_plan['buy_order_value']:.2f})",
-        f"매도 LOC 기준가 (+{cfg['sell_atr_mult']}×ATR): ${today_plan['sell_limit']:.2f} -> 주문 {today_plan['sell_qty']}주 (${today_plan['sell_order_value']:.2f})",
+        f"매수 LOC 기준가 (-{cfg['buy_atr_mult']}×ATR): ${today_plan['buy_limit']:,.2f} -> 주문 {today_plan['buy_qty']}주 (${today_plan['buy_order_value']:,.2f})",
+        f"매도 LOC 기준가 (+{cfg['sell_atr_mult']}×ATR): ${today_plan['sell_limit']:,.2f} -> 주문 {today_plan['sell_qty']}주 (${today_plan['sell_order_value']:,.2f})",
         "-" * 72,
-        f"[시뮬레이션·{cfg['execution_mode']}] 매수체결: {sim['buy_fills']}회 | 매도체결: {sim['sell_fills']}회 | 종료 N: {sim['final_n']} | 종료 C: ${sim['final_c']:.2f} | 현금건강도(H): {sim['health_pct']}% | 총자산: ${sim['total_asset']:.2f}",
+        f"[시뮬레이션·{cfg['execution_mode']}] 매수체결: {sim['buy_fills']}회 | 매도체결: {sim['sell_fills']}회 | 종료 N: {sim['final_n']} | 종료 C: ${sim['final_c']:,.2f} | 현금건강도(H): {sim['health_pct']}% | 총자산: ${sim['total_asset']:,.2f}",
     ]
     return "\n".join(lines)
 
@@ -318,12 +318,12 @@ def main() -> None:
     discord_msg = (
         f"**[{cfg['ticker']} 코어 포지션 리포트 ({latest_date}) | {cfg['execution_mode']}]**\n"
         f"• 구간: {df.index[0].date()} ~ {latest_date} ({len(df)}거래일, {cfg['lookback_period']})\n"
-        f"• 종가: ${latest_close:.2f} | {cfg['atr_period']}일 ATR: ${latest_atr:.2f} ({today_plan['atr_pct_display']}%)\n"
-        f"• 기준선(Baseline): ${today_plan['effective_baseline']:,.2f} (고정={cfg['use_constant_baseline']}) | 균형가격(E): ${today_plan['e_price']:.2f}\n"
-        f"• 승수(M): {cfg['multiplier_m']} | Transaction Size: ${today_plan['tx_size']:.2f}\n"
-        f"• 🟢 **매수 LOC 기준가 (-{cfg['buy_atr_mult']}×ATR)**: ${today_plan['buy_limit']:.2f} -> {today_plan['buy_qty']}주 (${today_plan['buy_order_value']:.2f})\n"
-        f"• 🔴 **매도 LOC 기준가 (+{cfg['sell_atr_mult']}×ATR)**: ${today_plan['sell_limit']:.2f} -> {today_plan['sell_qty']}주 (${today_plan['sell_order_value']:.2f})\n"
-        f"• 시뮬레이션({cfg['execution_mode']}): 매수 {sim['buy_fills']}회 / 매도 {sim['sell_fills']}회 | N {sim['final_n']} | C ${sim['final_c']:.2f} | H {sim['health_pct']}% | 총자산 ${sim['total_asset']:.2f}"
+        f"• 종가: ${latest_close:,.2f} | {cfg['atr_period']}일 ATR: ${latest_atr:,.2f} ({today_plan['atr_pct_display']}%)\n"
+        f"• 기준선(Baseline): ${today_plan['effective_baseline']:,.2f} (고정={cfg['use_constant_baseline']}) | 균형가격(E): ${today_plan['e_price']:,.2f}\n"
+        f"• 승수(M): {cfg['multiplier_m']} | Transaction Size: ${today_plan['tx_size']:,.2f}\n"
+        f"• 🟢 **매수 LOC 기준가 (-{cfg['buy_atr_mult']}×ATR)**: ${today_plan['buy_limit']:,.2f} -> {today_plan['buy_qty']}주 (${today_plan['buy_order_value']:,.2f})\n"
+        f"• 🔴 **매도 LOC 기준가 (+{cfg['sell_atr_mult']}×ATR)**: ${today_plan['sell_limit']:,.2f} -> {today_plan['sell_qty']}주 (${today_plan['sell_order_value']:,.2f})\n"
+        f"• 시뮬레이션({cfg['execution_mode']}): 매수 {sim['buy_fills']}회 / 매도 {sim['sell_fills']}회 | N {sim['final_n']} | C ${sim['final_c']:,.2f} | H {sim['health_pct']}% | 총자산 ${sim['total_asset']:,.2f}"
     )
     send_discord_notification(discord_webhook, discord_msg)
 
