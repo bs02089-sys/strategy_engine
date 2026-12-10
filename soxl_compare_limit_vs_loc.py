@@ -15,6 +15,9 @@ ENV_FILE_PATH = Path(".env")
 REVIEW_BLOCK_KEY = ">>>_REVIEW_AFTER_1Y_OPTIMIZATION_<<<"
 ATR_PERIODS = (14, 20)
 
+ANSI_BOLD = "\033[1m"
+ANSI_RESET = "\033[0m"
+
 
 def load_dotenv(env_path: Path = ENV_FILE_PATH) -> None:
     if _external_load_dotenv is not None:
@@ -268,6 +271,35 @@ def simulate_mode(
     }
 
 
+def pick_top_pick_index(results: list[dict[str, float | int | str]]) -> int | None:
+    if not results:
+        return None
+    # 1순위: 최종 총자산(높을수록 유리), 2순위: MDD(0에 가까울수록 유리), 3순위: 현금건강도 H(높을수록 유리)
+    best_idx = max(
+        range(len(results)),
+        key=lambda idx: (
+            float(results[idx]["total_asset"]),
+            float(results[idx]["max_dd_pct"]),
+            float(results[idx]["health_pct"]),
+        ),
+    )
+    return best_idx
+
+
+def format_result_line(r: dict[str, float | int | str], is_top_pick: bool) -> str:
+    badge = " [★ TOP1]" if is_top_pick else ""
+    line = (
+        f"ATR:{r['atr_period']:2d} | {r['mode']:5s} | "
+        f"매수승수:{r['buy_mult']} 매도승수:{r['sell_mult']} | "
+        f"매수:{r['buy_fills']}회 매도:{r['sell_fills']}회 | "
+        f"MDD:{r['max_dd_pct']}% | 종료N:{r['final_n']} 종료C:${r['final_c']:,.2f} "
+        f"H:{r['health_pct']}% | 총자산:${r['total_asset']:,.2f}{badge}"
+    )
+    if is_top_pick:
+        return f"{ANSI_BOLD}{line}{ANSI_RESET}"
+    return line
+
+
 def main() -> None:
     state, cfg = load_state_and_config()
     df = fetch_soxl_data(
@@ -281,19 +313,15 @@ def main() -> None:
         results.append(simulate_mode(df, state, cfg, atr_period=p, mode="limit"))
         results.append(simulate_mode(df, state, cfg, atr_period=p, mode="loc"))
 
+    top_idx = pick_top_pick_index(results)
+
     print(
         f"[{cfg['ticker']}] 기간: {df.index[0].date()} ~ {df.index[-1].date()} "
         f"({len(df)}거래일, {cfg['lookback_period']}, ATR={list(ATR_PERIODS)}, M={cfg['multiplier_m']})"
     )
-    print("-" * 104)
-    for r in results:
-        print(
-            f"ATR:{r['atr_period']:2d} | {r['mode']:5s} | "
-            f"매수승수:{r['buy_mult']} 매도승수:{r['sell_mult']} | "
-            f"매수:{r['buy_fills']}회 매도:{r['sell_fills']}회 | "
-            f"MDD:{r['max_dd_pct']}% | 종료N:{r['final_n']} 종료C:${r['final_c']:,.2f} "
-            f"H:{r['health_pct']}% | 총자산:${r['total_asset']:,.2f}"
-        )
+    print("-" * 112)
+    for idx, r in enumerate(results):
+        print(format_result_line(r, is_top_pick=(idx == top_idx)))
 
 
 if __name__ == "__main__":
