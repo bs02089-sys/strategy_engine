@@ -19,6 +19,10 @@ EXECUTION_MODE = "LOC"
 DEFAULT_B_RAISE_PCT = 0.10
 
 
+def _clamp(val: float, low: float, high: float) -> float:
+    return max(low, min(high, val))
+
+
 def load_dotenv(env_path: Path = ENV_FILE_PATH) -> None:
     if _external_load_dotenv is not None:
         _external_load_dotenv(dotenv_path=env_path, override=False)
@@ -229,7 +233,6 @@ def simulate_combo(
                     buy_fills += 1
                     consecutive_buys += 1
 
-                    # 저자 철학: 매수 체결이 3회 연속 누적될 때 기준선(B)을 10% 상향하고 카운트 초기화
                     if mode in ("every_buy", "streak_3_buy") and consecutive_buys >= raise_trigger:
                         b = round(b * (1.0 + raise_pct), 2)
                         consecutive_buys = 0
@@ -259,20 +262,21 @@ def simulate_combo(
 
     final_close = float(df["Close"].iloc[-1])
     total_asset = round(c + (n * final_close), 2)
-    health_ratio = min(1.0, max(0.0, c / b)) if b > 0 else 0.0
+    health_ratio = _clamp(c / b, 0.0, 1.0) if b > 0 else 0.0
     health_pct = round(health_ratio * 100.0, 1)
 
-    # 저자 철학 기반 철학점수(Philosophy Score):
-    # - 자산 성장 지수: (총자산 / 초기총자산) * 100
-    # - 현금건강도(H) 가산: health_pct * 0.30 (현금건강도 중시)
-    # - 최저현금 유지율 가산: min(1.0, min_cash / max(1.0, init_c)) * 20 (현금 여력 방어)
-    # - 최대낙폭(MDD) 감점: max_dd_pct * 0.60 (낙폭 리스크 제어)
-    asset_index = (total_asset / max(1.0, init_asset)) * 100.0
-    cash_floor_ratio = min(1.0, max(0.0, min_cash / max(1.0, init_c)))
-    philosophy_score = round(
-        asset_index + (health_pct * 0.30) + (cash_floor_ratio * 20.0) - (max_dd_pct * 0.60),
-        2,
-    )
+    # 100점 만점 철학점수 계산 (총 100점):
+    # - 자산 성과(최대 45점): 총자산/초기자산 비율을 0.5x~2.0x 구간으로 정규화
+    # - 현금건강도 H(최대 20점): health_ratio * 20
+    # - 최저현금 방어력(최대 15점): clamp(min_cash / init_c, 0, 1) * 15
+    # - 낙폭 방어력(최대 20점): (1 - clamp(max_dd_pct / 100, 0, 1)) * 20
+    asset_ratio = total_asset / max(1.0, init_asset)
+    asset_pts = _clamp((asset_ratio - 0.5) / 1.5, 0.0, 1.0) * 45.0
+    health_pts = health_ratio * 20.0
+    cash_pts = _clamp(min_cash / max(1.0, init_c), 0.0, 1.0) * 15.0
+    dd_pts = (1.0 - _clamp(max_dd_pct / 100.0, 0.0, 1.0)) * 20.0
+
+    philosophy_score = round(_clamp(asset_pts + health_pts + cash_pts + dd_pts, 0.0, 100.0), 2)
 
     latest_atr = float(df["ATR"].iloc[-1])
     next_plan = compute_order_plan(
@@ -345,7 +349,7 @@ def main() -> None:
         f"[{cfg['ticker']}] 저자 철학 반영 ATR(20 vs 14) × 기준선 3종 비교 ({cfg['execution_mode']}, 기간: {cfg['lookback_period']})"
     )
     print(
-        "철학점수 기준: 자산지수(총자산/초기자산×100) + 현금건강도(H)×0.30 + 최저현금유지율×20 - 최대낙폭(MDD%)×0.60"
+        "철학점수(100점 만점): 자산성과(45점) + 현금건강도(20점) + 최저현금방어(15점) + 낙폭방어(20점)"
     )
     print("=" * 108)
 
@@ -355,14 +359,14 @@ def main() -> None:
 
         badges: list[str] = []
         if is_best_score:
-            badges.append("★ TOP PICK (저자 철학점수)")
+            badges.append("★ TOP PICK (철학점수/100)")
         if is_best_asset:
             badges.append("◆ 최고총자산")
         badge_str = f"  [{' / '.join(badges)}]" if badges else ""
 
         print(
             f"▶ {r['combo_title']} ({r['start_date']} ~ {r['end_date']}, {r['bars']}거래일)"
-            f" | 철학점수: {r['philosophy_score']:,.2f}{badge_str}"
+            f" | 철학점수: {r['philosophy_score']:.2f}/100{badge_str}"
         )
         print(
             f"  체결: 매수 {r['buy_fills']}회 | 매도 {r['sell_fills']}회 | B상향 {r['b_raises']}회"
