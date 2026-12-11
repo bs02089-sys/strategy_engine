@@ -1,26 +1,26 @@
 {
-  "timestamp": "2026-12-10T11:06:53.762485",
+  "timestamp": "2026-12-11T11:57:20.788320",
   "total_score": 5,
   "degraded_signals": [],
   "signals": [
     {
       "name": "Yield Curve Inversion",
       "score": 0,
-      "detail": "Normal (+0.14%p) (+0)",
+      "detail": "Normal (+0.15%p) (+0)",
       "group": "leading",
       "data_ok": true
     },
     {
       "name": "Market Breadth",
       "score": 0,
-      "detail": "Market breadth stable (+0) | Market balance maintained (RSP/SPY ratio +2.8%) (+0)",
+      "detail": "Market breadth stable (+0) | Market balance maintained (RSP/SPY ratio +3.5%) (+0)",
       "group": "confirm",
       "data_ok": true
     },
     {
       "name": "Credit Spread",
       "score": 0,
-      "detail": "HY stable (3.60%) (+0) | IG stable (0.95%) (+0)",
+      "detail": "HY stable (3.65%) (+0) | IG stable (0.95%) (+0)",
       "group": "confirm",
       "data_ok": true
     },
@@ -48,7 +48,7 @@
     {
       "name": "Momentum Strategy",
       "score": 1,
-      "detail": "SPX momentum healthy (6.3%) (+0) | Defensive sectors outperform growth (+4.0% gap) (+1)",
+      "detail": "SPX momentum healthy (2.3%) (+0) | Defensive sectors outperform growth (+4.4% gap) (+1)",
       "group": "confirm",
       "data_ok": true
     }
