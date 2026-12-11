@@ -1,22 +1,29 @@
 """SOXL 코어 포지션(ATR) 통합 백테스트.
 
 한 파일로 아래를 모두 본다 (주문 계산 규칙은 soxl_core_rules.py 를 실전과 공유):
-  [0] 구성 비교: ATR 기간 × 체결 방식(지정가/LOC) × 고정 기준선(ON/OFF), 전체 구간·JSON 승수
+  [0] 구성 비교: ATR 기간 × 체결 방식(지정가/LOC) × 기준선 방식 5종, 전체 구간·JSON 승수
+      + 가중균등 점수(100점) 와 최고 최종자산 표시
   [1] 워크 포워드(Out-of-Sample) 검증 — ATR 기간별
   [2] 시작 시점 민감도 — ATR 기간별
 
+기준선(B) 방식:
+  constant      고정 B (baseline_target 유지)
+  card          카드식: 매수마다 B += 매수금액 × 10%
+  every_buy     매수마다 B × (1 + b_raise_pct)          ※ 카드식보다 훨씬 공격적으로 B 가 커진다
+  streak_3_buy  3연속 매수마다 B × (1 + b_raise_pct)
+  hybrid_3buy   고정 B 로 시작 + 3연속 매수 상향(건강도·횟수 제한, 매도 시 복귀 옵션)
+
 사용 예:
-    python soxl_atr_backtest.py --period 6y                          # 기본
-    python soxl_atr_backtest.py --period 6y --atr-periods 14,20      # ATR 14 vs 20
-    python soxl_atr_backtest.py --period 6y --fill-mode loc          # [1][2] 를 LOC 체결로
-    python soxl_atr_backtest.py --period 6y --const-baseline off     # [1][2] 를 기준선 성장(+10%)으로
+    python soxl_atr_backtest.py --period 6y --atr-periods 20,14
+    python soxl_atr_backtest.py --period 6y --fill-mode loc --baseline-mode hybrid_3buy   # [1][2] 설정
 
 --period 는 임시로 JSON 의 lookback_period 를 덮어쓴다 (JSON 은 건드리지 않는다).
-[0] 은 항상 모든 조합을 비교하므로 --fill-mode / --const-baseline 의 영향을 받지 않는다.
+[0] 은 항상 모든 체결·기준선 조합을 비교하므로 --fill-mode / --baseline-mode 의 영향을 받지 않는다.
 """
 
 import argparse
 import math
+from dataclasses import dataclass
 from typing import Any
 
 import pandas as pd
@@ -34,6 +41,12 @@ from soxl_core_rules import (
 
 # 현금 고갈 방지를 위한 최소 현금건강도 기준 (%)
 MIN_HEALTH_PCT = 15.0
+
+# 가중균등 점수 배점 (4개 항목 각 25점씩 총 100점)
+WEIGHT_MDD_DEFENSE = 25.0
+WEIGHT_FINAL_ASSET = 25.0
+WEIGHT_CASH_HEALTH = 25.0
+WEIGHT_MIN_CASH = 25.0
 
 # 격자 끝값에서 최적이 나오면 격자 밖에 더 좋은 값이 있을 수 있어 한 칸씩 넓혀 두었다
 BUY_MULTS = [1.5, 2.0, 2.5, 3.0, 3.5, 4.0]
@@ -55,6 +68,70 @@ SENSITIVITY_START_DATES = [
     "2025-04-07",  # 2025년 변동성 구간 진입
 ]
 
+BASELINE_MODES = {
+    "constant": "고정B",
+    "card": "카드식(+매수금액×10%)",
+    "every_buy": "매수마다 B×1.1",
+    "streak_3_buy": "3연속매수 B×1.1",
+    "hybrid_3buy": "하이브리드",
+}
+
+
+def _clamp(val: float, low: float, high: float) -> float:
+    return max(low, min(high, val))
+
+
+# ─────────────────────────────────────────────
+# 기준선(B) 갱신
+# ─────────────────────────────────────────────
+
+@dataclass
+class BaselineState:
+    b: float
+    consecutive_buys: int = 0
+    raises: int = 0
+
+
+def apply_baseline_update(
+    mode: str,
+    st: BaselineState,
+    cash: float,
+    base_target: float,
+    buy_cost: float,
+    event: str,
+    cfg: dict,
+) -> None:
+    """체결 직후 기준선 B 를 모드 규칙대로 갱신한다 (st 를 직접 수정).
+
+    hybrid 전용 옵션(최소 건강도·최대 횟수·상향 유지 여부)은 hybrid_3buy 에만 적용한다.
+    (예전 코드는 최대 횟수 제한이 streak_3_buy 에도 걸려 순수 3연속 방식이 아니었다)
+    """
+    raise_pct = float(cfg["b_raise_pct"])
+
+    if event == "buy":
+        st.consecutive_buys += 1
+        if mode == "card":
+            st.b += buy_cost * BASELINE_GROWTH
+        elif mode == "every_buy":
+            st.b = round(st.b * (1.0 + raise_pct), 2)
+            st.raises += 1
+            st.consecutive_buys = 0
+        elif mode in ("streak_3_buy", "hybrid_3buy") and st.consecutive_buys >= 3:
+            allowed = True
+            if mode == "hybrid_3buy":
+                max_raises = int(cfg["hybrid_max_raises"])
+                by_count = max_raises <= 0 or st.raises < max_raises
+                by_health = compute_health(cash, st.b) >= float(cfg["hybrid_min_health"])
+                allowed = by_count and by_health
+            if allowed:
+                st.b = round(st.b * (1.0 + raise_pct), 2)
+                st.raises += 1
+            st.consecutive_buys = 0
+    else:  # sell
+        st.consecutive_buys = 0
+        if mode == "hybrid_3buy" and not bool(cfg["hybrid_keep_raised_b"]):
+            st.b = round(base_target, 2)
+
 
 # ─────────────────────────────────────────────
 # 시뮬레이션
@@ -67,12 +144,27 @@ def initial_position(first_close: float, state: dict, cfg: dict) -> tuple[float,
     json   : 상태 파일의 보유수량·현금을 그대로 쓴다. 단, 윈도우 시작 가격이 E(=B÷N)와 동떨어져 있으면
              첫 며칠은 '시작 상태 불일치를 메우는 매매'가 결과를 지배한다.
     """
-    use_const = bool(cfg["use_constant_baseline"])
+    mode = cfg["baseline_mode"]
     base_target = float(cfg["baseline_target"])
-    b = base_target if (use_const and base_target > 0) else float(state["baseline_b"])
+    if mode in ("constant", "hybrid_3buy") and base_target > 0:
+        b = base_target
+    else:
+        b = float(state["baseline_b"])
     if cfg.get("init_mode", "day_one") == "day_one":
         return b, float(math.floor(b / first_close)), b
     return b, float(state["shares_n"]), float(state["operating_cash_c"])
+
+
+def balanced_score(mdd_pct: float, asset_ratio: float, final_health: float, min_cash_ratio: float) -> float:
+    """가중균등 점수(100점): MDD 방어 + 최종자산 + 현금건강도 + 최저현금 (각 25점).
+
+    ※ 현금 관련 항목이 둘(50%)이라 현금을 많이 남기는 구성(적게 사는 구성)이 유리하게 나온다.
+    """
+    dd_pts = (1.0 - _clamp(abs(mdd_pct) / 100.0, 0.0, 1.0)) * WEIGHT_MDD_DEFENSE
+    asset_pts = _clamp((asset_ratio - 0.5) / 1.5, 0.0, 1.0) * WEIGHT_FINAL_ASSET
+    health_pts = _clamp(final_health, 0.0, 1.0) * WEIGHT_CASH_HEALTH
+    cash_pts = _clamp(min_cash_ratio, 0.0, 1.0) * WEIGHT_MIN_CASH
+    return round(_clamp(dd_pts + asset_pts + health_pts + cash_pts, 0.0, 100.0), 2)
 
 
 def simulate_pair_orders(
@@ -82,9 +174,16 @@ def simulate_pair_orders(
     buy_mult: float,
     sell_mult: float,
 ) -> dict[str, Any]:
-    use_const = bool(cfg["use_constant_baseline"])
+    mode = cfg["baseline_mode"]
     fill_mode = cfg.get("fill_mode", "limit")
-    cfg_pair = {**cfg, "buy_atr_mult": buy_mult, "sell_atr_mult": sell_mult}
+    base_target = float(cfg["baseline_target"])
+    # 고정 기준선은 규칙 모듈의 use_constant_baseline 으로, 나머지 모드는 현재 B 를 그대로 쓴다
+    cfg_pair = {
+        **cfg,
+        "buy_atr_mult": buy_mult,
+        "sell_atr_mult": sell_mult,
+        "use_constant_baseline": mode == "constant",
+    }
 
     opens = df["Open"].to_numpy(dtype=float)
     highs = df["High"].to_numpy(dtype=float)
@@ -92,21 +191,24 @@ def simulate_pair_orders(
     closes = df["Close"].to_numpy(dtype=float)
     atrs = df["ATR"].to_numpy(dtype=float)
 
-    b, n, c = initial_position(closes[0], state, cfg)
+    b0, n, c = initial_position(closes[0], state, cfg)
+    st = BaselineState(b=b0)
+    init_cash = c
     init_total_capital = max(1.0, c + n * closes[0])
 
     buy_fills = 0
     sell_fills = 0
     income_total = 0.0          # 사용자에게 인출되는 수입 — 계좌 밖으로 나가도 '번 돈'이므로 성과에 포함한다
-    min_h_pct = compute_health(c, b) * 100.0
+    min_h_pct = compute_health(c, st.b) * 100.0
+    min_cash = c
     equity = [init_total_capital]
 
     for i in range(1, len(closes)):
         prev_close, prev_atr = closes[i - 1], atrs[i - 1]
         o, h, l, cl = opens[i], highs[i], lows[i], closes[i]
 
-        if n > 0 and b > 0 and prev_close > 0 and prev_atr > 0:
-            plan = compute_order_levels(b, n, c, prev_close, prev_atr, cfg_pair)
+        if n > 0 and st.b > 0 and prev_close > 0 and prev_atr > 0:
+            plan = compute_order_levels(st.b, n, c, prev_close, prev_atr, cfg_pair)
             buy_limit, sell_limit = plan["buy_limit"], plan["sell_limit"]
             buy_qty, sell_qty = plan["buy_qty"], plan["sell_qty"]
 
@@ -138,21 +240,22 @@ def simulate_pair_orders(
                     cost = buy_qty * buy_px
                     c -= cost
                     n += buy_qty
-                    if not use_const:
-                        b += cost * BASELINE_GROWTH
                     buy_fills += 1
+                    apply_baseline_update(mode, st, c, base_target, cost, "buy", cfg)
                 else:
                     qty = min(sell_qty, int(n))
                     if qty <= 0:
                         continue
                     proceeds = qty * sell_px
-                    income = income_for_sale(proceeds, compute_health(c, b))
+                    income = income_for_sale(proceeds, compute_health(c, st.b))
                     c += proceeds - income
                     n -= qty
                     income_total += income
                     sell_fills += 1
+                    apply_baseline_update(mode, st, c, base_target, 0.0, "sell", cfg)
 
-        min_h_pct = min(min_h_pct, compute_health(c, b) * 100.0)
+        min_h_pct = min(min_h_pct, compute_health(c, st.b) * 100.0)
+        min_cash = min(min_cash, c)
         equity.append(c + n * cl + income_total)
 
     eq = pd.Series(equity, index=df.index)
@@ -162,19 +265,32 @@ def simulate_pair_orders(
         if len(rets) > 1 and float(rets.std()) > 0
         else 0.0
     )
-    tot_ret_pct = ((float(eq.iloc[-1]) / float(eq.iloc[0])) - 1.0) * 100.0
+    total_asset = float(eq.iloc[-1])
+    tot_ret_pct = ((total_asset / float(eq.iloc[0])) - 1.0) * 100.0
     drawdown = (eq - eq.cummax()) / eq.cummax()
     mdd_pct = float(drawdown.min()) * 100.0 if len(drawdown) > 0 else 0.0
+    final_health = compute_health(c, st.b)
+
+    score = balanced_score(
+        mdd_pct=mdd_pct,
+        asset_ratio=total_asset / init_total_capital,
+        final_health=final_health,
+        min_cash_ratio=min_cash / max(1.0, init_cash),
+    )
 
     return {
+        "score": score,
         "sharpe": round(sharpe, 2),
         "total_return_pct": round(tot_ret_pct, 2),
-        "total_asset": round(float(eq.iloc[-1]), 2),     # 현금 + 주식 + 누적 수입
+        "total_asset": round(total_asset, 2),     # 현금 + 주식 + 누적 수입
         "mdd_pct": round(mdd_pct, 2),
         "buy_fills": buy_fills,
         "sell_fills": sell_fills,
+        "b_raises": st.raises,
+        "final_b": round(st.b, 2),
         "min_h_pct": round(float(min_h_pct), 1),
-        "final_h_pct": round(float(compute_health(c, b) * 100.0), 1),
+        "final_h_pct": round(float(final_health * 100.0), 1),
+        "min_cash": round(float(min_cash), 2),
         "final_c": round(float(c), 2),
         "income_total": round(float(income_total), 2),
     }
@@ -194,26 +310,31 @@ def run_config_matrix(
     rows: list[dict] = []
     for atr_p, df in frames.items():
         for fill_mode in ("limit", "loc"):
-            for const in (True, False):
-                c2 = {**cfg, "fill_mode": fill_mode, "use_constant_baseline": const}
+            for mode_key, mode_label in BASELINE_MODES.items():
+                c2 = {**cfg, "fill_mode": fill_mode, "baseline_mode": mode_key}
                 r = simulate_pair_orders(df, state, c2, buy_mult, sell_mult)
                 rows.append({
                     "ATR": atr_p,
                     "체결": FILL_LABELS[fill_mode],
-                    "고정B": "ON" if const else "OFF",
+                    "기준선": mode_label,
+                    "점수": r["score"],
                     "총자산($)": r["total_asset"],
                     "수익률(%)": r["total_return_pct"],
                     "MDD(%)": r["mdd_pct"],
-                    "최저H(%)": r["min_h_pct"],
+                    "최저현금($)": r["min_cash"],
                     "최종H(%)": r["final_h_pct"],
                     "수입($)": r["income_total"],
+                    "B상향": r["b_raises"],
                     "매수/매도": f"{r['buy_fills']}/{r['sell_fills']}",
                 })
     out = pd.DataFrame(rows)
     if not out.empty:
-        # 1순위 총자산(수입 포함), 2순위 MDD(0에 가까울수록), 3순위 최종 H
-        best = out.sort_values(["총자산($)", "MDD(%)", "최종H(%)"], ascending=False).index[0]
-        out["★"] = ["★" if idx == best else "" for idx in out.index]
+        best_score = out["점수"].max()
+        best_asset = out["총자산($)"].max()
+        out["표시"] = [
+            ("★" if s == best_score else "") + ("◆" if a == best_asset else "")
+            for s, a in zip(out["점수"], out["총자산($)"])
+        ]
     return out
 
 
@@ -342,12 +463,12 @@ def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="SOXL ATR 코어 포지션 통합 백테스트")
     p.add_argument("--fill-mode", choices=["limit", "loc"], default=None,
                    help="[1][2] 체결 방식. 생략하면 JSON strategy_config.execution_mode")
-    p.add_argument("--const-baseline", choices=["on", "off"], default=None,
-                   help="[1][2] 고정 기준선. 생략하면 JSON 값")
+    p.add_argument("--baseline-mode", choices=list(BASELINE_MODES), default=None,
+                   help="[1][2] 기준선 방식. 생략하면 JSON use_constant_baseline (true=constant, false=card)")
     p.add_argument("--init-mode", choices=["day_one", "json"], default="day_one",
                    help="day_one=윈도우 첫날 카드 규칙으로 시작, json=상태 파일 값으로 시작")
     p.add_argument("--period", default=None, help="yfinance 기간 (예: 6y, max). 생략하면 JSON 값")
-    p.add_argument("--atr-periods", default=None, help="쉼표 구분 ATR 기간 (예: 14,20). 생략하면 JSON 값")
+    p.add_argument("--atr-periods", default=None, help="쉼표 구분 ATR 기간 (예: 20,14). 생략하면 JSON 값")
     p.add_argument("--buy-mult", type=float, default=None, help="[0][2] 매수 ATR 배수 (생략하면 JSON 값)")
     p.add_argument("--sell-mult", type=float, default=None, help="[0][2] 매도 ATR 배수 (생략하면 JSON 값)")
     return p.parse_args()
@@ -359,8 +480,8 @@ def main() -> None:
     cfg["init_mode"] = args.init_mode
     if args.fill_mode is not None:
         cfg["fill_mode"] = args.fill_mode
-    if args.const_baseline is not None:
-        cfg["use_constant_baseline"] = args.const_baseline == "on"
+    if args.baseline_mode is not None:
+        cfg["baseline_mode"] = args.baseline_mode
     if args.period:
         cfg["lookback_period"] = args.period
     atr_periods = (
@@ -382,13 +503,21 @@ def main() -> None:
         f" | 시작 방식: {cfg['init_mode']}"
     )
     print(
-        f"[1][2] 설정 → 체결: {FILL_LABELS[cfg['fill_mode']]} | "
-        f"고정 기준선: {'ON' if cfg['use_constant_baseline'] else 'OFF'}\n"
+        f"[1][2] 설정 → 체결: {FILL_LABELS[cfg['fill_mode']]} | 기준선: {BASELINE_MODES[cfg['baseline_mode']]}"
+    )
+    print(
+        f"하이브리드 설정: 상향유지={cfg['hybrid_keep_raised_b']} | 최소현금건강도={cfg['hybrid_min_health'] * 100:.0f}%"
+        f" | 최대상향={cfg['hybrid_max_raises'] or '무제한'} | 상향률={cfg['b_raise_pct'] * 100:.0f}%\n"
     )
 
     matrix = run_config_matrix(frames, state, cfg, ref_buy, ref_sell)
     print(f"=== [0] 구성 비교 (전체 구간, Buy={ref_buy:.1f} / Sell={ref_sell:.2f}) — 총자산은 현금+주식+누적 수입 ===")
     print(matrix.to_string(index=False))
+    print("★ 균등점수 1위 | ◆ 최고 최종자산")
+    print(
+        f"※ 균등점수(100점) = MDD방어({WEIGHT_MDD_DEFENSE:.0f}) + 최종자산({WEIGHT_FINAL_ASSET:.0f})"
+        f" + 현금건강도({WEIGHT_CASH_HEALTH:.0f}) + 최저현금({WEIGHT_MIN_CASH:.0f}) — 현금 항목이 50%라 현금을 많이 남기는 구성이 유리합니다."
+    )
     print("※ 한 번의 경로 결과입니다. 시작 시점·데이터 길이에 따라 순위가 바뀔 수 있으니 [1][2] 와 함께 보세요.\n")
 
     for atr_p, df in frames.items():
