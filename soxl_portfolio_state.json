@@ -2,7 +2,7 @@
   "_comment": "SOXL 코어 포지션 상태 및 ATR/포지션 사이징 설정 (평균단가 $47.6961 기준선 정렬)",
   "baseline": 9968.4849,
   "shares": 209,
-  "operating_cash": 14332.74,
+  "operating_cash": 14332.74, 
   "discord_webhook": "",
   "last_snapshot": {
     "date": null,
