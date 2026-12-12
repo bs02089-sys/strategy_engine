@@ -1,4 +1,4 @@
-"""SOXL 현금건강도(H) 임계치 검증 스크립트 (vectorbt 기반)."""
+"""SOXL 현금건강도(H) 임계치 6년 검증 스크립트 (equity_curve MDD 반영)."""
 
 from __future__ import annotations
 
@@ -8,7 +8,6 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
-import vectorbt as vbt
 
 from soxl_core_rules import (
     STATE_FILE_PATH,
@@ -21,23 +20,32 @@ from soxl_core_rules import (
 DEFAULT_THRESHOLDS = (0.25, 0.30, 0.35, 0.40, 0.45, 0.50)
 
 
+def calc_mdd_pct(equity_curve: np.ndarray) -> float:
+    """일별 총자산(equity_curve) 배열에서 전고점 대비 최대낙폭(%)을 계산한다."""
+    if len(equity_curve) == 0:
+        return 0.0
+    running_peak = np.maximum.accumulate(equity_curve)
+    drawdowns = np.where(running_peak > 0, (running_peak - equity_curve) / running_peak, 0.0)
+    return float(np.max(drawdowns) * 100.0)
+
+
 def simulate_threshold(
     df: pd.DataFrame,
     base_state: dict[str, Any],
     base_cfg: dict[str, Any],
     threshold: float,
 ) -> dict[str, Any]:
-    """단일 현금건강도 임계치에 대해 일별 LOC 체결 및 현금건강도 경로를 시뮬레이션한다."""
+    """단일 현금건강도 임계치에 대해 6년 일별 LOC 체결 및 현금건강도 경로를 시뮬레이션한다."""
     cfg = dict(base_cfg)
     cfg["health_threshold"] = float(threshold)
 
     baseline_b = float(base_state["baseline_b"])
     shares_n = int(base_state["shares_n"])
     cash_c = float(base_state["operating_cash_c"])
-    initial_equity = cash_c + shares_n * float(df.iloc[0]["Close"])
 
-    order_sizes = np.zeros(len(df), dtype=float)
-    order_prices = np.zeros(len(df), dtype=float)
+    start_close = float(df.iloc[0]["Close"])
+    initial_equity = cash_c + shares_n * start_close
+
     equity_curve = np.zeros(len(df), dtype=float)
     health_curve = np.zeros(len(df), dtype=float)
     throttled_days = 0
@@ -63,16 +71,12 @@ def simulate_threshold(
                 cfg=cfg,
             )
 
-            # Day One 제안 또는 LOC 매수 체결 가정 (종가/저가 기준 보수적 근사)
             if int(plan.get("day_one_qty", 0)) > 0:
                 buy_qty = int(plan["day_one_qty"])
-                buy_px = close_px
-                cost = buy_qty * buy_px
+                cost = buy_qty * close_px
                 if buy_qty > 0 and cost <= cash_c:
                     cash_c -= cost
                     shares_n += buy_qty
-                    order_sizes[i] += buy_qty
-                    order_prices[i] = buy_px
             else:
                 buy_qty = int(plan.get("buy_qty", 0))
                 buy_limit = float(plan.get("buy_limit", 0.0))
@@ -82,8 +86,6 @@ def simulate_threshold(
                     if actual_qty > 0:
                         cash_c -= actual_qty * exec_px
                         shares_n += actual_qty
-                        order_sizes[i] += actual_qty
-                        order_prices[i] = exec_px
 
                 sell_qty = int(plan.get("sell_qty", 0))
                 sell_limit = float(plan.get("sell_limit", 0.0))
@@ -93,30 +95,14 @@ def simulate_threshold(
                     if actual_qty > 0:
                         cash_c += actual_qty * exec_px
                         shares_n -= actual_qty
-                        order_sizes[i] -= actual_qty
-                        order_prices[i] = exec_px
 
         equity_curve[i] = cash_c + shares_n * close_px
 
-    close_series = df["Close"].astype(float)
-    size_series = pd.Series(order_sizes, index=df.index)
-    price_series = pd.Series(
-        np.where(order_prices > 0, order_prices, close_series),
-        index=df.index,
-    )
-
-    pf = vbt.Portfolio.from_orders(
-        close=close_series,
-        size=size_series,
-        price=price_series,
-        init_cash=initial_equity,
-        freq="1D",
-    )
-
+    final_equity = float(equity_curve[-1])
     min_health_pct = float(np.min(health_curve) * 100.0)
     final_health_pct = float(health_curve[-1] * 100.0)
-    mdd_pct = float(abs(pf.max_drawdown()) * 100.0)
-    total_return_pct = float(pf.total_return() * 100.0)
+    mdd_pct = calc_mdd_pct(equity_curve)
+    total_return_pct = ((final_equity - initial_equity) / initial_equity * 100.0) if initial_equity > 0 else 0.0
 
     return {
         "threshold_pct": round(threshold * 100.0, 1),
@@ -133,22 +119,16 @@ def simulate_threshold(
 def run_backtest(
     state_file: Path,
     thresholds: tuple[float, ...],
-    lookback_override: str | None = None,
+    lookback_override: str | None = "6y",
 ) -> pd.DataFrame:
     state, cfg = load_state_and_config(state_file)
-    lookback = lookback_override or cfg.get("lookback_period", "1y")
+    lookback = lookback_override or cfg.get("lookback_period", "6y")
     raw_df = fetch_ohlc(cfg["ticker"], lookback)
     atr_df = attach_wilder_atr(raw_df, cfg["atr_period"]).dropna(subset=["ATR"])
 
-    results = [
-        simulate_threshold(atr_df, state, cfg, th)
-        for th in thresholds
-    ]
+    results = [simulate_threshold(atr_df, state, cfg, th) for th in thresholds]
     result_df = pd.DataFrame(results)
 
-    # 1순위: 현금방어력(최저 현금건강도 높을수록 유리, 축소일수 적을수록 유리)
-    # 2순위: MDD(최대낙폭 절대값 작을수록 유리)
-    # 3순위: 수익률(총 수익률 높을수록 유리)
     sorted_df = result_df.sort_values(
         by=["min_health_pct", "throttled_days", "mdd_pct", "total_return_pct"],
         ascending=[False, True, True, False],
@@ -158,7 +138,7 @@ def run_backtest(
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="SOXL 현금건강도 임계치 6종 검증기")
+    parser = argparse.ArgumentParser(description="SOXL 현금건강도 임계치 6년 검증기")
     parser.add_argument(
         "--state-file",
         type=Path,
@@ -168,8 +148,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--period",
         type=str,
-        default=None,
-        help="OHLC 조회 기간 덮어쓰기 (예: 6mo, 1y, 2y)",
+        default="6y",
+        help="OHLC 조회 기간 (기본값: 6y)",
     )
     return parser.parse_args(argv)
 
