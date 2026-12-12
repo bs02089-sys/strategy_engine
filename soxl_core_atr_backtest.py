@@ -5,6 +5,7 @@
       + 가중균등 점수(100점) 와 최고 최종자산 표시
   [1] 워크 포워드(Out-of-Sample) 검증 — ATR 기간별
   [2] 시작 시점 민감도 — ATR 기간별
+  [3] 승수 격자 — 선택한 승수가 안정적인 구간인지(고원) 튀는 값인지(봉우리) 확인
 
 기준선(B) 방식:
   constant      고정 B (baseline_target 유지)
@@ -325,6 +326,7 @@ def run_config_matrix(
                     "최종H(%)": r["final_h_pct"],
                     "수입($)": r["income_total"],
                     "B상향": r["b_raises"],
+                    "최종B($)": r["final_b"],
                     "매수/매도": f"{r['buy_fills']}/{r['sell_fills']}",
                 })
     out = pd.DataFrame(rows)
@@ -414,11 +416,18 @@ def run_start_date_sensitivity(
     rows: list[dict] = []
     end_date = df.index[-1].date()
 
+    seen_starts: set = set()
     for raw_date in SENSITIVITY_START_DATES:
-        candidates = df.index[df.index >= pd.Timestamp(raw_date)]
+        target = pd.Timestamp(raw_date)
+        if target < df.index[0]:
+            continue   # 데이터 시작 이전 날짜는 제외 (첫 봉으로 몰려 같은 행이 반복되던 문제)
+        candidates = df.index[df.index >= target]
         if len(candidates) == 0:
             continue
         actual_start = candidates[0]
+        if actual_start in seen_starts:
+            continue
+        seen_starts.add(actual_start)
         sub_df = df.loc[actual_start:]
         if len(sub_df) < 20:
             continue
@@ -445,6 +454,36 @@ def run_start_date_sensitivity(
         })
 
     return pd.DataFrame(rows)
+
+
+# ─────────────────────────────────────────────
+# [3] 승수 격자 (전체 구간)
+# ─────────────────────────────────────────────
+
+def run_multiplier_grid(df: pd.DataFrame, state: dict, cfg: dict) -> dict[str, pd.DataFrame]:
+    """매수·매도 ATR 배수 격자를 같은 구간에서 돌려 표로 만든다.
+
+    선택한 승수가 '평평한 고원' 위에 있는지, 이웃 칸보다 유독 튀는 '뾰족한 봉우리'인지 확인하는 용도다.
+    봉우리라면 과최적화 가능성이 크다.
+    """
+    rows = []
+    for buy_m in BUY_MULTS:
+        for sell_m in SELL_MULTS:
+            r = simulate_pair_orders(df, state, cfg, buy_m, sell_m)
+            rows.append({"buy": buy_m, "sell": sell_m, **r})
+    grid = pd.DataFrame(rows)
+
+    def pivot(col: str) -> pd.DataFrame:
+        t = grid.pivot(index="buy", columns="sell", values=col)
+        t.index.name = "매수\\매도"
+        t.columns.name = None
+        return t
+
+    return {
+        "총자산($)": pivot("total_asset"),
+        "MDD(%)": pivot("mdd_pct"),
+        "균등점수": pivot("score"),
+    }
 
 
 # ─────────────────────────────────────────────
@@ -542,11 +581,25 @@ def main() -> None:
 
         sens_df = run_start_date_sensitivity(df, state, cfg, ref_buy, ref_sell)
         print(f"=== [2] 시작 시점 민감도 비교 (Buy={ref_buy:.1f} / Sell={ref_sell:.2f}) ===")
+        skipped = [d for d in SENSITIVITY_START_DATES if pd.Timestamp(d) < df.index[0]]
+        if skipped:
+            print(f"※ 데이터 시작({df.index[0].date()}) 이전인 시작일 {len(skipped)}개 제외: {', '.join(skipped)}")
         if sens_df.empty:
             print("비교 가능한 시작 시점 데이터가 없습니다. (--period 를 6y 이상으로 늘려 보세요)\n")
         else:
             print(sens_df.to_string(index=False))
             print()
+
+        grid = run_multiplier_grid(df, state, cfg)
+        print(
+            f"=== [3] 승수 격자 (전체 구간, 체결: {FILL_LABELS[cfg['fill_mode']]}, 기준선: {BASELINE_MODES[cfg['baseline_mode']]})"
+            f" — 현재 JSON 승수 Buy={cfg['buy_atr_mult']:.1f} / Sell={cfg['sell_atr_mult']:.2f} ==="
+        )
+        for title, table in grid.items():
+            print(f"[{title}]")
+            print(table.to_string(float_format=lambda v: f"{v:,.2f}"))
+            print()
+        print("※ 이웃 칸과 비슷한 값이 넓게 이어지면 안정적(고원), 한 칸만 유독 좋으면 과최적화 의심(봉우리)입니다.\n")
 
 
 if __name__ == "__main__":
