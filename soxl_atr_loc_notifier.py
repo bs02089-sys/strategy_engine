@@ -62,7 +62,6 @@ def compute_budgets(plan: Dict[str, Any]) -> tuple[float, float, float]:
     """매수예산, 매도예산, 총예산을 계산한다."""
     buy_budget = float(plan.get("buy_budget", 0.0))
 
-    # plan에 별도 sell_budget 키가 있으면 사용하고, 없으면 매도 지정가 × 매도 수량으로 계산
     if plan.get("sell_budget") is not None:
         sell_budget = float(plan["sell_budget"])
     else:
@@ -127,7 +126,7 @@ def main() -> None:
             f" | 매수계수 BM: {plan['buy_factor']:.2f}"
         ),
         (
-            f"기준가(E): ${plan['e_price']:,.2f} | 거래규모(T): ${plan['tx_size']:,.2f}"
+            f"기준가(E): ${plan['e_price']:,.2f}"
         ),
         (
             f"매수예산: ${buy_budget:,.2f} | 매도예산: ${sell_budget:,.2f} | 총예산: ${total_budget:,.2f}"
