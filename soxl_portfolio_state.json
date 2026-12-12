@@ -1,28 +1,41 @@
 {
-  "_comment": "SOXL 코어 포지션 상태 및 ATR/포지션 사이징 설정 (평균단가 $47.6961 기준선 정렬)",
-  "baseline": 9968.4849,
-  "shares": 209,
-  "operating_cash": 14332.74, 
-  "discord_webhook": "",
-  "last_snapshot": {
-    "date": null,
-    "close": null,
-    "atr14": null,
-    "e_price": null,
-    "buy_limit": null,
-    "sell_limit": null
+  "_comment": "통합 포트폴리오 상태 파일 — 12/16 외화RP 만기 및 3번 계좌 $3,000 이체 후 적용 (PL은 수동 재량 보유로 JSON 제외)",
+  "target_weights": {
+    "SOXL": 0.6,
+    "TQQQ": 0.2
   },
-  "strategy_config": {
-    "ticker": "SOXL",
-    "lookback_period": "2y",
-    "atr_period": 14,
-    "execution_mode": "loc",
-    ">>>_REVIEW_AFTER_1Y_OPTIMIZATION_<<<": {
+  "notification": {
+    "channel": "discord",
+    "mode": "combined_single_message"
+  },
+  "accounts": {
+    "account_1_soxl": {
+      "account_no": 1,
+      "ticker": "SOXL",
+      "baseline_b": 9968.4849,
+      "shares_n": 209,
+      "operating_cash_c": 14332.74,
+      "lookback_period": "2y",
+      "atr_period": 14,
+      "fill_mode": "loc",
+      "use_constant_baseline": true,
       "buy_atr_mult": 3.0,
       "sell_atr_mult": 1.5,
-      "multiplier_m": 0.5,
+      "multiplier_m": 0.5
+    },
+    "account_3_tqqq": {
+      "account_no": 3,
+      "ticker": "TQQQ",
+      "baseline_b": 7255.36,
+      "shares_n": 158,
+      "operating_cash_c": 3000.0,
+      "lookback_period": "2y",
+      "atr_period": 14,
+      "fill_mode": "loc",
       "use_constant_baseline": true,
-      "baseline_target": 9968.4849
+      "buy_atr_mult": 3.0,
+      "sell_atr_mult": 1.5,
+      "multiplier_m": 0.5
     }
   }
 }
