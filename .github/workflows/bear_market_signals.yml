@@ -2,7 +2,8 @@ name: Bear Market Signals Engine
 
 on:
   schedule:
-    - cron: "0 23 * * 1-5"
+    # 월~금 오전 9시 (한국 시간, KST) = 일~목 00:00 (UTC)
+    - cron: '0 0 * * 0-4'
   workflow_dispatch:
 
 # 수동 실행과 스케줄이 겹쳐 상태 파일 push 가 충돌하는 것을 방지
