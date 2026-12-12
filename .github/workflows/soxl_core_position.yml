@@ -27,4 +27,4 @@ jobs:
       - name: Run SOXL Core Position
         env:
           DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
-        run: python soxl_core_atr.py
+        run: python soxl_atr_loc_notifier.py
