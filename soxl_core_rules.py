@@ -71,6 +71,13 @@ def _first_present(raw: dict, *keys: str) -> Any:
     raise KeyError(f"설정 파일에 필요한 값이 없습니다: {' 또는 '.join(keys)}")
 
 
+def _require_dict(parent: dict, key: str) -> dict[str, Any]:
+    val = parent.get(key)
+    if not isinstance(val, dict):
+        raise KeyError(f"설정 파일에 필수 객체(dict)가 없거나 올바르지 않습니다: {key}")
+    return val
+
+
 def parse_fill_mode(value: Any) -> str:
     key = str(value).strip().lower()
     mapping = {"loc": "loc", "limit": "limit", "지정가": "limit"}
@@ -88,6 +95,9 @@ def load_state_and_config(path: Path = STATE_FILE_PATH) -> tuple[dict, dict]:
     with path.open("r", encoding="utf-8") as f:
         raw = json.load(f)
 
+    if not isinstance(raw, dict):
+        raise ValueError(f"설정 파일 최상위 구조가 JSON 객체가 아닙니다: {path}")
+
     # 실전 JSON 은 baseline/shares/operating_cash, 예전 파일은 *_b/_n/_c 키를 쓴다 — 둘 다 허용
     state = {
         "baseline_b": float(_first_present(raw, "baseline", "baseline_b")),
@@ -95,16 +105,20 @@ def load_state_and_config(path: Path = STATE_FILE_PATH) -> tuple[dict, dict]:
         "operating_cash_c": float(_first_present(raw, "operating_cash", "operating_cash_c")),
     }
 
-    strat = raw["strategy_config"]
-    opt_target = strat[REVIEW_BLOCK_KEY]
+    strat = _require_dict(raw, "strategy_config")
+    opt_target = _require_dict(strat, REVIEW_BLOCK_KEY)
+
+    atr_period = int(strat.get("atr_period", DEFAULT_ATR_PERIOD))
+    if atr_period <= 0:
+        raise ValueError(f"atr_period 는 1 이상의 정수여야 합니다: {atr_period}")
 
     cfg = {
-        "ticker": str(strat["ticker"]),
-        "lookback_period": str(strat["lookback_period"]),
-        "atr_period": int(strat.get("atr_period", DEFAULT_ATR_PERIOD)),
-        "buy_atr_mult": float(opt_target["buy_atr_mult"]),
-        "sell_atr_mult": float(opt_target["sell_atr_mult"]),
-        "multiplier_m": float(opt_target["multiplier_m"]),
+        "ticker": str(_first_present(strat, "ticker")),
+        "lookback_period": str(_first_present(strat, "lookback_period")),
+        "atr_period": atr_period,
+        "buy_atr_mult": float(_first_present(opt_target, "buy_atr_mult")),
+        "sell_atr_mult": float(_first_present(opt_target, "sell_atr_mult")),
+        "multiplier_m": float(_first_present(opt_target, "multiplier_m")),
         "use_constant_baseline": bool(opt_target.get("use_constant_baseline", True)),
         "baseline_target": float(opt_target.get("baseline_target", 0.0)),
         # --- 백테스트 전용 기준선 변형 옵션 (JSON 에 없으면 기본값) ---
@@ -141,15 +155,30 @@ def fetch_ohlc(ticker: str, period: str) -> pd.DataFrame:
     if hasattr(df.columns, "nlevels") and df.columns.nlevels > 1:
         df.columns = df.columns.get_level_values(0)
 
-    df = df[["Open", "High", "Low", "Close"]].dropna().copy()
+    required_cols = ["Open", "High", "Low", "Close"]
+    missing = [col for col in required_cols if col not in df.columns]
+    if missing:
+        raise RuntimeError(f"{ticker} 일봉 데이터에 필수 컬럼이 없습니다: {', '.join(missing)}")
+
+    df = df[required_cols].dropna().copy()
+    df = df[df["Close"].astype(float) > 0].copy()
     df = df.sort_index()
     df = df[~df.index.duplicated(keep="last")]
+    if df.empty:
+        raise RuntimeError(f"{ticker} 유효한 일봉 데이터가 없습니다.")
     return df
 
 
 def attach_wilder_atr(raw_df: pd.DataFrame, atr_period: int) -> pd.DataFrame:
     """Wilder ATR 을 'ATR' 컬럼으로 붙인다 (워밍업 구간은 제거)."""
+    if atr_period <= 0:
+        raise ValueError(f"atr_period 는 1 이상의 정수여야 합니다: {atr_period}")
+
     df = raw_df.copy()
+    if df.empty or len(df) <= atr_period:
+        df["ATR"] = pd.Series(dtype="float64", index=df.index)
+        return df.iloc[0:0].copy()
+
     highs = df["High"].astype(float).tolist()
     lows = df["Low"].astype(float).tolist()
     closes = df["Close"].astype(float).tolist()
@@ -163,12 +192,11 @@ def attach_wilder_atr(raw_df: pd.DataFrame, atr_period: int) -> pd.DataFrame:
         ))
 
     atr_series = [float("nan")] * len(closes)
-    if len(closes) > atr_period:
-        curr_atr = sum(trs[1: atr_period + 1]) / float(atr_period)
-        atr_series[atr_period] = curr_atr
-        for i in range(atr_period + 1, len(closes)):
-            curr_atr = (curr_atr * (atr_period - 1) + trs[i]) / float(atr_period)
-            atr_series[i] = curr_atr
+    curr_atr = sum(trs[1: atr_period + 1]) / float(atr_period)
+    atr_series[atr_period] = curr_atr
+    for i in range(atr_period + 1, len(closes)):
+        curr_atr = (curr_atr * (atr_period - 1) + trs[i]) / float(atr_period)
+        atr_series[i] = curr_atr
 
     df["ATR"] = atr_series
     return df.dropna(subset=["ATR"]).copy()
@@ -213,14 +241,19 @@ def compute_order_levels(
     sell_mult = float(cfg["sell_atr_mult"])
     mult_m = float(cfg["multiplier_m"])
 
+    safe_close = max(0.0, float(ref_close))
+    safe_atr = max(0.0, float(ref_atr))
+    safe_cash = max(0.0, float(cash_c))
+
     base = effective_baseline(baseline_b, cfg)
-    atr_pct = (ref_atr / ref_close) if ref_close > 0 else 0.0
+    atr_pct = (safe_atr / safe_close) if safe_close > 0 else 0.0
     tx_size = round(base * atr_pct * mult_m, 2)                       # T = B × ATR% × M
-    health = compute_health(cash_c, base)
+    health = compute_health(safe_cash, base)
     bm = buy_factor(health)
     buy_budget = round(tx_size * bm, 2)
 
     plan: dict[str, Any] = {
+        "state_baseline_b": round(float(baseline_b), 2),
         "effective_baseline": round(base, 2),
         "health": health,
         "buy_factor": bm,
@@ -231,15 +264,17 @@ def compute_order_levels(
         "sell_limit": 0.0,
         "buy_qty": 0,
         "sell_qty": 0,
+        "day_one_qty": 0,
         "income_if_sold": 0.0,
         "notes": [],
     }
 
     # 보유수량 0 → E = B ÷ N 이 정의되지 않는다 (카드 Day one: 시장가로 B ÷ 현재가 먼저 매수)
     if shares_n <= 0:
-        plan["day_one_qty"] = int(math.floor(base / ref_close)) if ref_close > 0 else 0
+        day_one_qty = int(math.floor(base / safe_close)) if safe_close > 0 else 0
+        plan["day_one_qty"] = day_one_qty
         plan["notes"].append(
-            f"보유수량 0 — E 계산 불가. 카드 Day one 규칙: 시장가로 약 {plan['day_one_qty']:,}주(B÷현재가) 먼저 매수"
+            f"보유수량 0 — E 계산 불가. 카드 Day one 규칙: 시장가로 약 {day_one_qty:,}주(B÷현재가) 먼저 매수"
         )
         return plan
 
@@ -247,7 +282,7 @@ def compute_order_levels(
     plan["e_price"] = round(e_price, 2)
 
     # --- 매수 ---
-    raw_buy_limit = e_price - buy_mult * ref_atr
+    raw_buy_limit = e_price - buy_mult * safe_atr
     if raw_buy_limit <= 0:
         plan["notes"].append("매수 지정가가 0 이하(E − ATR×배수 ≤ 0) — 오늘은 매수 주문 없음")
     else:
@@ -255,13 +290,13 @@ def compute_order_levels(
         plan["buy_limit"] = buy_limit
         if buy_limit > 0:
             raw_qty = int(math.floor(buy_budget / buy_limit))
-            affordable = int(math.floor(cash_c / buy_limit))
+            affordable = int(math.floor(safe_cash / buy_limit))
             plan["buy_qty"] = max(0, min(raw_qty, affordable))
         if health <= 0:
             plan["notes"].append("건강도 0% — 매수 중단 (매도 대금으로 현금을 다시 채울 때까지)")
 
     # --- 매도 ---
-    sell_limit = round(e_price + sell_mult * ref_atr, 2)
+    sell_limit = round(e_price + sell_mult * safe_atr, 2)
     plan["sell_limit"] = sell_limit
     if sell_limit > 0:
         plan["sell_qty"] = min(int(math.floor(shares_n)), int(math.floor(tx_size / sell_limit)))
