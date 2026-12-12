@@ -1,9 +1,10 @@
 """SOXL 코어 포지션(ATR) 공통 규칙.
 
-실전 주문 계획(soxl_core_atr.py)과 백테스트(soxl_core_atr_backtest.py)가 '같은 함수'를 써서
-규칙이 두 곳에서 따로 어긋나는 일(예: 매수 테이퍼 식)이 없도록 한다.
-규칙을 바꿀 때는 이 파일만 고친다.
+실전 주문 계획(soxl_core_atr.py), 알림기(soxl_atr_loc_notifier.py),
+백테스트(soxl_core_atr_backtest.py)가 동일한 핵심 계산 함수를 사용한다.
 """
+
+from __future__ import annotations
 
 import json
 import math
@@ -21,7 +22,7 @@ except ImportError:
 
 STATE_FILE_PATH = Path("soxl_portfolio_state.json")
 ENV_FILE_PATH = Path(".env")
-REVIEW_BLOCK_KEY = ">>>_REVIEW_AFTER_1Y_OPTIMIZATION_<<<"
+LEGACY_REVIEW_BLOCK_KEY = ">>>_REVIEW_AFTER_1Y_OPTIMIZATION_<<<"
 DEFAULT_ATR_PERIOD = 14
 
 # 전략 카드 규칙
@@ -32,11 +33,11 @@ BASELINE_GROWTH = 0.10      # 매수 후 B += 매수금액 × 10% (고정 기준
 
 FILL_LABELS = {"loc": "LOC", "limit": "지정가"}
 
-# 기준선(B) 변형(백테스트 전용) 기본값 — JSON 의 review 블록에 같은 이름의 키가 있으면 그 값을 쓴다
+# 백테스트 전용 기준선 변형 기본값
 DEFAULT_B_RAISE_PCT = 0.10
-DEFAULT_HYBRID_KEEP_RAISED_B = True    # True: 상향된 B 유지, False: 매도 체결 시 고정 기준선으로 복귀
-DEFAULT_HYBRID_MIN_HEALTH = 0.50       # 현금건강도(C/B) 50% 미만이면 B 상향 보류 (0.0이면 미적용)
-DEFAULT_HYBRID_MAX_RAISES = 5          # 0이면 무제한, 양수면 최대 상향 횟수 제한
+DEFAULT_HYBRID_KEEP_RAISED_B = True
+DEFAULT_HYBRID_MIN_HEALTH = 0.50
+DEFAULT_HYBRID_MAX_RAISES = 5
 
 
 # ─────────────────────────────────────────────
@@ -44,7 +45,7 @@ DEFAULT_HYBRID_MAX_RAISES = 5          # 0이면 무제한, 양수면 최대 상
 # ─────────────────────────────────────────────
 
 def load_dotenv(env_path: Path = ENV_FILE_PATH) -> None:
-    """.env 의 값을 환경변수로 읽는다. 이미 설정된 환경변수(예: GitHub Actions secrets)가 우선한다."""
+    """.env 의 값을 환경변수로 읽는다. 이미 설정된 환경변수가 우선한다."""
     if _external_load_dotenv is not None:
         _external_load_dotenv(dotenv_path=env_path, override=False)
         return
@@ -64,14 +65,14 @@ def load_dotenv(env_path: Path = ENV_FILE_PATH) -> None:
                 os.environ[key] = val
 
 
-def _first_present(raw: dict, *keys: str) -> Any:
+def _first_present(raw: dict[str, Any], *keys: str) -> Any:
     for key in keys:
         if raw.get(key) is not None:
             return raw[key]
     raise KeyError(f"설정 파일에 필요한 값이 없습니다: {' 또는 '.join(keys)}")
 
 
-def _require_dict(parent: dict, key: str) -> dict[str, Any]:
+def _require_dict(parent: dict[str, Any], key: str) -> dict[str, Any]:
     val = parent.get(key)
     if not isinstance(val, dict):
         raise KeyError(f"설정 파일에 필수 객체(dict)가 없거나 올바르지 않습니다: {key}")
@@ -86,7 +87,27 @@ def parse_fill_mode(value: Any) -> str:
     return mapping[key]
 
 
-def load_state_and_config(path: Path = STATE_FILE_PATH) -> tuple[dict, dict]:
+def _resolve_param_source(raw: dict[str, Any], strat: dict[str, Any]) -> dict[str, Any]:
+    """전략 파라미터 소스를 결정한다.
+
+    우선순위:
+    1) strategy_config 안에 직접 정의된 값
+    2) 과거 호환용 legacy 리뷰 블록(있을 경우 fallback)
+    3) 최상위 raw 객체(fallback)
+    """
+    merged: dict[str, Any] = {}
+    if isinstance(raw, dict):
+        merged.update(raw)
+
+    legacy_review = strat.get(LEGACY_REVIEW_BLOCK_KEY)
+    if isinstance(legacy_review, dict):
+        merged.update(legacy_review)
+
+    merged.update(strat)
+    return merged
+
+
+def load_state_and_config(path: Path = STATE_FILE_PATH) -> tuple[dict[str, Any], dict[str, Any]]:
     if not path.exists():
         raise FileNotFoundError(f"설정 파일이 없습니다: {path}")
 
@@ -98,7 +119,6 @@ def load_state_and_config(path: Path = STATE_FILE_PATH) -> tuple[dict, dict]:
     if not isinstance(raw, dict):
         raise ValueError(f"설정 파일 최상위 구조가 JSON 객체가 아닙니다: {path}")
 
-    # 실전 JSON 은 baseline/shares/operating_cash, 예전 파일은 *_b/_n/_c 키를 쓴다 — 둘 다 허용
     state = {
         "baseline_b": float(_first_present(raw, "baseline", "baseline_b")),
         "shares_n": float(_first_present(raw, "shares", "shares_n")),
@@ -106,38 +126,41 @@ def load_state_and_config(path: Path = STATE_FILE_PATH) -> tuple[dict, dict]:
     }
 
     strat = _require_dict(raw, "strategy_config")
-    opt_target = _require_dict(strat, REVIEW_BLOCK_KEY)
+    params = _resolve_param_source(raw, strat)
 
-    atr_period = int(strat.get("atr_period", DEFAULT_ATR_PERIOD))
+    atr_period = int(params.get("atr_period", DEFAULT_ATR_PERIOD))
     if atr_period <= 0:
         raise ValueError(f"atr_period 는 1 이상의 정수여야 합니다: {atr_period}")
 
-    cfg = {
-        "ticker": str(_first_present(strat, "ticker")),
-        "lookback_period": str(_first_present(strat, "lookback_period")),
+    ticker_val = strat.get("ticker") or raw.get("ticker")
+    if not ticker_val:
+        raise KeyError("설정 파일에 필요한 값이 없습니다: ticker")
+
+    use_constant = bool(params.get("use_constant_baseline", True))
+
+    cfg: dict[str, Any] = {
+        "ticker": str(ticker_val).strip().upper(),
+        "lookback_period": str(params.get("lookback_period", "2y")),
         "atr_period": atr_period,
-        "buy_atr_mult": float(_first_present(opt_target, "buy_atr_mult")),
-        "sell_atr_mult": float(_first_present(opt_target, "sell_atr_mult")),
-        "multiplier_m": float(_first_present(opt_target, "multiplier_m")),
-        "use_constant_baseline": bool(opt_target.get("use_constant_baseline", True)),
-        "baseline_target": float(opt_target.get("baseline_target", 0.0)),
-        # --- 백테스트 전용 기준선 변형 옵션 (JSON 에 없으면 기본값) ---
-        "b_raise_pct": float(opt_target.get("b_raise_pct", DEFAULT_B_RAISE_PCT)),
+        "buy_atr_mult": float(_first_present(params, "buy_atr_mult")),
+        "sell_atr_mult": float(_first_present(params, "sell_atr_mult")),
+        "multiplier_m": float(_first_present(params, "multiplier_m")),
+        "use_constant_baseline": use_constant,
+        "baseline_target": float(params.get("baseline_target", 0.0)),
+        "b_raise_pct": float(params.get("b_raise_pct", DEFAULT_B_RAISE_PCT)),
         "hybrid_keep_raised_b": bool(
-            opt_target.get("hybrid_keep_raised_b", DEFAULT_HYBRID_KEEP_RAISED_B)
+            params.get("hybrid_keep_raised_b", DEFAULT_HYBRID_KEEP_RAISED_B)
         ),
-        "hybrid_min_health": float(opt_target.get("hybrid_min_health", DEFAULT_HYBRID_MIN_HEALTH)),
-        "hybrid_max_raises": int(opt_target.get("hybrid_max_raises", DEFAULT_HYBRID_MAX_RAISES)),
-        # loc | limit. strategy_config.execution_mode 로 지정 (없으면 LOC)
-        "fill_mode": parse_fill_mode(strat.get("execution_mode", "loc")),
+        "hybrid_min_health": float(params.get("hybrid_min_health", DEFAULT_HYBRID_MIN_HEALTH)),
+        "hybrid_max_raises": int(params.get("hybrid_max_raises", DEFAULT_HYBRID_MAX_RAISES)),
+        "fill_mode": parse_fill_mode(params.get("execution_mode", params.get("fill_mode", "loc"))),
     }
-    # 백테스트 기본 기준선 방식: JSON 의 use_constant_baseline 이 켜져 있으면 고정B, 꺼져 있으면 카드식 성장
     cfg["baseline_mode"] = "constant" if cfg["use_constant_baseline"] else "card"
     return state, cfg
 
 
 # ─────────────────────────────────────────────
-# 데이터
+# 데이터 및 ATR 계산
 # ─────────────────────────────────────────────
 
 def fetch_ohlc(ticker: str, period: str) -> pd.DataFrame:
@@ -185,14 +208,16 @@ def attach_wilder_atr(raw_df: pd.DataFrame, atr_period: int) -> pd.DataFrame:
 
     trs = [float("nan")]
     for i in range(1, len(closes)):
-        trs.append(max(
-            highs[i] - lows[i],
-            abs(highs[i] - closes[i - 1]),
-            abs(lows[i] - closes[i - 1]),
-        ))
+        trs.append(
+            max(
+                highs[i] - lows[i],
+                abs(highs[i] - closes[i - 1]),
+                abs(lows[i] - closes[i - 1]),
+            )
+        )
 
     atr_series = [float("nan")] * len(closes)
-    curr_atr = sum(trs[1: atr_period + 1]) / float(atr_period)
+    curr_atr = sum(trs[1 : atr_period + 1]) / float(atr_period)
     atr_series[atr_period] = curr_atr
     for i in range(atr_period + 1, len(closes)):
         curr_atr = (curr_atr * (atr_period - 1) + trs[i]) / float(atr_period)
@@ -206,7 +231,7 @@ def attach_wilder_atr(raw_df: pd.DataFrame, atr_period: int) -> pd.DataFrame:
 # 주문 규칙 (카드)
 # ─────────────────────────────────────────────
 
-def effective_baseline(baseline_b: float, cfg: dict) -> float:
+def effective_baseline(baseline_b: float, cfg: dict[str, Any]) -> float:
     """고정 기준선은 use_constant_baseline 이 켜져 있고 baseline_target > 0 일 때만 사용."""
     if cfg.get("use_constant_baseline") and float(cfg.get("baseline_target", 0.0)) > 0:
         return float(cfg["baseline_target"])
@@ -234,7 +259,7 @@ def compute_order_levels(
     cash_c: float,
     ref_close: float,
     ref_atr: float,
-    cfg: dict,
+    cfg: dict[str, Any],
 ) -> dict[str, Any]:
     """오늘의 지정가·수량 계획. 실전과 백테스트가 공통으로 사용한다."""
     buy_mult = float(cfg["buy_atr_mult"])
@@ -247,7 +272,7 @@ def compute_order_levels(
 
     base = effective_baseline(baseline_b, cfg)
     atr_pct = (safe_atr / safe_close) if safe_close > 0 else 0.0
-    tx_size = round(base * atr_pct * mult_m, 2)                       # T = B × ATR% × M
+    tx_size = round(base * atr_pct * mult_m, 2)
     health = compute_health(safe_cash, base)
     bm = buy_factor(health)
     buy_budget = round(tx_size * bm, 2)
@@ -269,7 +294,6 @@ def compute_order_levels(
         "notes": [],
     }
 
-    # 보유수량 0 → E = B ÷ N 이 정의되지 않는다 (카드 Day one: 시장가로 B ÷ 현재가 먼저 매수)
     if shares_n <= 0:
         day_one_qty = int(math.floor(base / safe_close)) if safe_close > 0 else 0
         plan["day_one_qty"] = day_one_qty
@@ -281,7 +305,6 @@ def compute_order_levels(
     e_price = base / shares_n
     plan["e_price"] = round(e_price, 2)
 
-    # --- 매수 ---
     raw_buy_limit = e_price - buy_mult * safe_atr
     if raw_buy_limit <= 0:
         plan["notes"].append("매수 지정가가 0 이하(E − ATR×배수 ≤ 0) — 오늘은 매수 주문 없음")
@@ -295,7 +318,6 @@ def compute_order_levels(
         if health <= 0:
             plan["notes"].append("건강도 0% — 매수 중단 (매도 대금으로 현금을 다시 채울 때까지)")
 
-    # --- 매도 ---
     sell_limit = round(e_price + sell_mult * safe_atr, 2)
     plan["sell_limit"] = sell_limit
     if sell_limit > 0:
