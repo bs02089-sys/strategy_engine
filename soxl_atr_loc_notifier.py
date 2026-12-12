@@ -11,6 +11,7 @@ from typing import Any
 from urllib import error, request
 
 from soxl_core_rules import (
+    ENV_FILE_PATH,
     FILL_LABELS,
     STATE_FILE_PATH,
     attach_wilder_atr,
@@ -18,6 +19,73 @@ from soxl_core_rules import (
     fetch_ohlc,
     load_state_and_config,
 )
+
+WEBHOOK_ENV_KEYS = (
+    "DISCORD_WEBHOOK",
+    "DISCORD_WEBHOOK_URL",
+    "SOXL_DISCORD_WEBHOOK_URL",
+)
+
+
+def _read_env_key_from_file(env_path: Path, target_key: str) -> str:
+    """지정된 .env 파일에서 target_key 값을 직접 읽는다."""
+    if not env_path.exists():
+        return ""
+
+    for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        if key.strip() == target_key:
+            return val.strip().strip('"').strip("'")
+    return ""
+
+
+def resolve_webhook_url(state_file: Path = STATE_FILE_PATH) -> str:
+    """환경변수 또는 .env / 로컬 설정 파일에서 디스코드 웹훅 URL을 찾는다."""
+    candidate_env_files = [
+        ENV_FILE_PATH,
+        Path(__file__).resolve().parent / ".env",
+        state_file.resolve().parent / ".env",
+    ]
+
+    for env_key in WEBHOOK_ENV_KEYS:
+        for env_path in candidate_env_files:
+            file_val = _read_env_key_from_file(env_path, env_key)
+            if file_val:
+                return file_val
+
+        env_val = os.environ.get(env_key, "").strip()
+        if env_val:
+            return env_val
+
+    script_dir = Path(__file__).resolve().parent
+    candidate_files = [
+        Path("discord_webhook.txt"),
+        script_dir / "discord_webhook.txt",
+        Path("webhook.json"),
+        script_dir / "webhook.json",
+    ]
+
+    for file_path in candidate_files:
+        if not file_path.exists():
+            continue
+        raw_text = file_path.read_text(encoding="utf-8").strip()
+        if not raw_text:
+            continue
+        if file_path.suffix == ".json":
+            data = json.loads(raw_text)
+            if isinstance(data, dict):
+                for k in ("discord_webhook", "discord_webhook_url", "webhook_url", "url"):
+                    if isinstance(data.get(k), str) and data[k].strip():
+                        return data[k].strip()
+        else:
+            first_line = raw_text.splitlines()[0].strip()
+            if first_line:
+                return first_line
+
+    return ""
 
 
 def build_message(
@@ -141,13 +209,16 @@ def main(argv: list[str] | None = None) -> None:
     message = build_message(state, cfg, ref_date, ref_close, ref_atr, plan)
     print(message)
 
-    webhook_url = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
     if args.dry_run:
         print("\n[--dry-run] 디스코드 발송을 건너뛰었습니다.")
         return
 
+    webhook_url = resolve_webhook_url(args.state_file)
     if not webhook_url:
-        print("\n[안내] DISCORD_WEBHOOK_URL 환경변수가 없어 콘솔 출력만 수행했습니다.")
+        print(
+            "\n[안내] 디스코드 웹훅 URL을 찾지 못했습니다. "
+            ".env에 DISCORD_WEBHOOK 값을 확인해 주세요."
+        )
         return
 
     send_discord_webhook(webhook_url, message)
