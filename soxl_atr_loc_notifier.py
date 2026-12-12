@@ -1,16 +1,18 @@
-"""SOXL 코어 포지션(ATR) 오늘의 주문 계획 — 반자동 매매용 알림.
+"""SOXL ATR14 LOC 주문 계획 계산 및 디스코드 알림 스크립트."""
 
-계산 규칙은 soxl_core_rules.py 에 있다 (백테스트와 공유).
-"""
+from __future__ import annotations
 
-from datetime import date, datetime
+import argparse
+import json
 import os
-from typing import Any, Dict, Optional
-
-import requests
+import sys
+from pathlib import Path
+from typing import Any
+from urllib import error, request
 
 from soxl_core_rules import (
     FILL_LABELS,
+    STATE_FILE_PATH,
     attach_wilder_atr,
     compute_order_levels,
     fetch_ohlc,
@@ -18,132 +20,124 @@ from soxl_core_rules import (
 )
 
 
-def partial_bar_warning(last_bar_date: date) -> Optional[str]:
-    """마지막 봉이 '오늘 장중 미완성 봉'일 수 있으면 경고 문구를 돌려준다.
+def build_message(
+    state: dict[str, Any],
+    cfg: dict[str, Any],
+    ref_date: str,
+    ref_close: float,
+    ref_atr: float,
+    plan: dict[str, Any],
+) -> str:
+    ticker = cfg["ticker"]
+    fill_label = FILL_LABELS.get(cfg["fill_mode"], str(cfg["fill_mode"]).upper())
+    health_pct = plan["health"] * 100.0
+    bm_pct = plan["buy_factor"] * 100.0
+    atr_pct = (ref_atr / ref_close * 100.0) if ref_close > 0 else 0.0
 
-    카드 기준은 '확정된 종가·ATR' 이므로 장중 실행 시 기준이 달라질 수 있다.
-    """
-    try:
-        from zoneinfo import ZoneInfo
+    lines = [
+        f"**[{ticker} ATR{cfg['atr_period']} {fill_label} 주문 계획]** ({ref_date})",
+        f"- 기준가(종가): `${ref_close:,.2f}` | ATR{cfg['atr_period']}: `${ref_atr:,.2f}` (`{atr_pct:.2f}%`)",
+        f"- 보유수량(N): `{int(state['shares_n']):,}주` | 운영현금(C): `${state['operating_cash_c']:,.2f}`",
+        f"- 기준선(B): `${plan['effective_baseline']:,.2f}` | 평단환산(E): `${plan['e_price']:,.2f}`",
+        f"- 현금건강도(H): `{health_pct:.1f}%` | 매수비율(BM): `{bm_pct:.1f}%` | 기준거래량(T): `${plan['tx_size']:,.2f}`",
+    ]
 
-        now_et = datetime.now(ZoneInfo("America/New_York"))
-    except Exception:
-        return None
-
-    # 미국 정규장 시간대(월~금 09:30~16:00 ET 근방) 중 당일 봉이 잡힌 경우 경고
-    if last_bar_date == now_et.date() and now_et.weekday() < 5 and now_et.hour < 16:
-        return (
-            f"마지막 봉({last_bar_date})이 미국 장중 미완성 봉일 수 있습니다 — "
-            "종가·ATR 이 확정되기 전이라 주문가가 달라질 수 있습니다 (장 마감 후 또는 개장 전에 실행 권장)"
-        )
-    return None
-
-
-def send_discord_notification(content: str, webhook_url: Optional[str] = None) -> bool:
-    """디스코드 웹훅으로 알림 메시지를 전송한다."""
-    url = (webhook_url or os.getenv("DISCORD_WEBHOOK") or "").strip()
-    if not url:
-        print("ℹ️ DISCORD_WEBHOOK 이 설정되지 않아 디스코드 알림을 건너뜁니다.")
-        return False
-
-    trimmed = content if len(content) <= 1990 else content[:1987] + "..."
-
-    try:
-        resp = requests.post(url, json={"content": trimmed}, timeout=10)
-        resp.raise_for_status()
-        print("✅ 디스코드 알림 전송 완료")
-        return True
-    except requests.RequestException as exc:
-        print(f"⚠️ 디스코드 알림 전송 실패: {exc}")
-        return False
-
-
-def compute_budgets(plan: Dict[str, Any]) -> tuple[float, float, float]:
-    """매수예산, 매도예산, 총예산을 계산한다."""
-    buy_budget = float(plan.get("buy_budget", 0.0))
-
-    if plan.get("sell_budget") is not None:
-        sell_budget = float(plan["sell_budget"])
+    if plan["day_one_qty"] > 0:
+        lines.append(f"- **Day One 매수 제안:** 시장가 약 `{plan['day_one_qty']:,}주`")
     else:
-        sell_budget = float(plan["sell_limit"]) * float(plan["sell_qty"])
-
-    total_budget = buy_budget + sell_budget
-    return buy_budget, sell_budget, total_budget
-
-
-def main() -> None:
-    state, cfg = load_state_and_config()
-    raw_df = fetch_ohlc(str(cfg["ticker"]), str(cfg["lookback_period"]))
-    df_atr = attach_wilder_atr(raw_df, int(cfg["atr_period"]))
-
-    if df_atr.empty:
-        msg = (
-            f"[{cfg['ticker']}] ATR 계산 결과가 비어 있습니다 "
-            f"(조회 행 수: {len(raw_df)}, ATR 기간: {cfg['atr_period']}). "
-            "lookback_period 를 늘리거나 데이터 소스를 확인하세요."
+        lines.append(
+            f"- **매수 {fill_label}:** `{plan['buy_qty']:,}주` @ `${plan['buy_limit']:,.2f}` (예산 `${plan['buy_budget']:,.2f}`)"
         )
-        print(f"⚠️ {msg}")
-        send_discord_notification(msg)
-        return
+        lines.append(
+            f"- **매도 {fill_label}:** `{plan['sell_qty']:,}주` @ `${plan['sell_limit']:,.2f}` (예상수입 `${plan['income_if_sold']:,.2f}`)"
+        )
 
-    last_date = df_atr.index[-1].date()
-    ref_close = float(df_atr["Close"].iloc[-1])
-    ref_atr = float(df_atr["ATR"].iloc[-1])
+    for note in plan.get("notes", []):
+        lines.append(f"  * 참고: {note}")
 
-    shares_n = int(state["shares_n"]) if float(state["shares_n"]).is_integer() else float(state["shares_n"])
+    return "\n".join(lines)
+
+
+def send_discord_webhook(webhook_url: str, content: str, timeout: float = 10.0) -> None:
+    payload = json.dumps({"content": content}, ensure_ascii=False).encode("utf-8")
+    req = request.Request(
+        webhook_url,
+        data=payload,
+        headers={
+            "Content-Type": "application/json; charset=utf-8",
+            "User-Agent": "SOXL-ATR-Notifier/1.0",
+        },
+        method="POST",
+    )
+    try:
+        with request.urlopen(req, timeout=timeout) as resp:
+            if resp.status not in (200, 204):
+                raise RuntimeError(f"디스코드 웹훅 응답 이상: HTTP {resp.status}")
+    except error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="replace")
+        raise RuntimeError(f"디스코드 전송 실패 (HTTP {exc.code}): {body}") from exc
+    except error.URLError as exc:
+        raise RuntimeError(f"디스코드 네트워크 오류: {exc.reason}") from exc
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="SOXL ATR14 LOC 주문 계획 알림기")
+    parser.add_argument(
+        "--state-file",
+        type=Path,
+        default=STATE_FILE_PATH,
+        help="포트폴리오 상태 JSON 경로 (기본값: soxl_portfolio_state.json)",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="디스코드로 발송하지 않고 콘솔에만 출력",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> None:
+    args = parse_args(argv)
+    state, cfg = load_state_and_config(args.state_file)
+
+    raw_df = fetch_ohlc(cfg["ticker"], cfg["lookback_period"])
+    atr_df = attach_wilder_atr(raw_df, cfg["atr_period"])
+    if atr_df.empty:
+        raise RuntimeError(f"{cfg['ticker']} ATR{cfg['atr_period']} 계산 결과가 비어 있습니다.")
+
+    latest = atr_df.iloc[-1]
+    ref_date = str(atr_df.index[-1].date()) if hasattr(atr_df.index[-1], "date") else str(atr_df.index[-1])
+    ref_close = float(latest["Close"])
+    ref_atr = float(latest["ATR"])
 
     plan = compute_order_levels(
         baseline_b=state["baseline_b"],
-        shares_n=shares_n,
+        shares_n=state["shares_n"],
         cash_c=state["operating_cash_c"],
         ref_close=ref_close,
         ref_atr=ref_atr,
         cfg=cfg,
     )
 
-    buy_budget, sell_budget, total_budget = compute_budgets(plan)
-
-    label = FILL_LABELS[cfg["fill_mode"]]
-    base_label = "고정 기준선 Constant B" if cfg["use_constant_baseline"] else "기준선 B(상태 파일)"
-
-    lines = [
-        f"[{cfg['ticker']}] 실전 {label} 주문 계획 (ATR{cfg['atr_period']} | {base_label})",
-        f"기준일: {last_date} | 종가: ${ref_close:,.2f} | ATR{cfg['atr_period']}: ${ref_atr:,.2f}",
-    ]
-
-    warning = partial_bar_warning(last_date)
-    if warning:
-        lines.append(f"⚠️ {warning}")
-
-    shares_fmt = f"{shares_n:,}" if isinstance(shares_n, int) else f"{shares_n:,.2f}"
-    buy_qty_fmt = f"{int(plan['buy_qty']):,}" if float(plan["buy_qty"]).is_integer() else f"{float(plan['buy_qty']):,.2f}"
-    sell_qty_fmt = f"{int(plan['sell_qty']):,}" if float(plan["sell_qty"]).is_integer() else f"{float(plan['sell_qty']):,.2f}"
-
-    lines.extend([
-        (
-            f"보유수량: {shares_fmt}주 | 운영현금: ${state['operating_cash_c']:,.2f}"
-            f" | B: ${plan['effective_baseline']:,.2f} | 현금건강도 H: {plan['health'] * 100:.1f}%"
-            f" | 매수계수 BM: {plan['buy_factor']:.2f}"
-        ),
-        (
-            f"기준가(E): ${plan['e_price']:,.2f}"
-        ),
-        (
-            f"매수예산: ${buy_budget:,.2f} | 매도예산: ${sell_budget:,.2f} | 총예산: ${total_budget:,.2f}"
-        ),
-        (
-            f"🎯 {label} 매수: ${plan['buy_limit']:,.2f} ({buy_qty_fmt}주) | "
-            f"{label} 매도: ${plan['sell_limit']:,.2f} ({sell_qty_fmt}주)"
-        ),
-    ])
-
-    for note in plan.get("notes", []):
-        lines.append(f"※ {note}")
-
-    message = "\n".join(lines)
+    message = build_message(state, cfg, ref_date, ref_close, ref_atr, plan)
     print(message)
-    send_discord_notification(message)
+
+    webhook_url = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
+    if args.dry_run:
+        print("\n[--dry-run] 디스코드 발송을 건너뛰었습니다.")
+        return
+
+    if not webhook_url:
+        print("\n[안내] DISCORD_WEBHOOK_URL 환경변수가 없어 콘솔 출력만 수행했습니다.")
+        return
+
+    send_discord_webhook(webhook_url, message)
+    print("\n디스코드 알림을 전송했습니다.")
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception as exc:
+        print(f"[오류] {exc}", file=sys.stderr)
+        sys.exit(1)
