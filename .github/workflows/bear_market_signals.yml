@@ -18,8 +18,8 @@ jobs:
     permissions:
       contents: write
     env:
-      DISCORD_WEBHOOK: \${{ secrets.DISCORD_WEBHOOK }}
-      DISCORD_USER_ID: \${{ secrets.DISCORD_USER_ID }}
+      DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
+      DISCORD_USER_ID: ${{ secrets.DISCORD_USER_ID }}
     steps:
       - uses: actions/checkout@v7
 
@@ -32,7 +32,7 @@ jobs:
           if git pull --rebase; then exit 0; fi
           sleep 3
           CA=/etc/ssl/certs/ca-certificates.crt
-          if [ -f "\$CA" ] && git -c http.sslCAInfo="\$CA" pull --rebase; then exit 0; fi
+          if [ -f "$CA" ] && git -c http.sslCAInfo="$CA" pull --rebase; then exit 0; fi
           echo "::warning::원격 동기화 실패 — 체크아웃(최신 커밋) 상태로 계속 진행합니다"
 
       - name: Set up Python
@@ -41,7 +41,8 @@ jobs:
           python-version: '3.14'
           cache: pip
 
-      - run: pip install -r requirements.txt
+      - name: Install dependencies
+        run: pip install -r requirements.txt
 
       - name: Install CAPE fallback dependencies (optional)
         # multpl.com 은 Cloudflare 때문에 requests 로 막힐 수 있다. 실패해도 본 실행은 계속한다 —
@@ -71,7 +72,7 @@ jobs:
           # 저장소 사본만 낡는다 (2026-09-20: 33일 동결돼 CAPE 폴백이 낡은 값을 쓸 위험이 있었다)
           [ -f "signal_report.json" ] && git add signal_report.json
           [ -f "cape_cache.json" ] && git add cape_cache.json
-          git commit -m "update: signals \$(date +'%Y-%m-%d')" || echo "No changes to commit"
+          git commit -m "update: signals $(date +'%Y-%m-%d')" || echo "No changes to commit"
           # -X theirs: 충돌 시 원격 버전 유지 — 봇 상태는 다음 실행에서 재생성.
           # pull 은 실패해도 계속 시도(|| true)하고, 상태 push 는 일시 네트워크/TLS 실패를
           # 3회까지 재시도해 흡수한다 — 최종 실패는 스텝 실패로 노출(2026-09-23 러너 TLS 실패 대응).
@@ -81,11 +82,11 @@ jobs:
           for i in 1 2 3; do
             git pull --rebase -X theirs || true
             if git push; then ok=true; break; fi
-            if [ -f "\$CA" ] && git -c http.sslCAInfo="\$CA" push; then ok=true; break; fi
-            echo "::warning::signals 상태 push 실패 (시도 \$i/3) — 3초 후 재시도"
+            if [ -f "$CA" ] && git -c http.sslCAInfo="$CA" push; then ok=true; break; fi
+            echo "::warning::signals 상태 push 실패 (시도 $i/3) — 3초 후 재시도"
             sleep 3
           done
-          \$ok || { echo "::error::signals 상태 push 3회 실패 — 이번 회차 상태가 저장되지 않았습니다"; exit 1; }
+          $ok || { echo "::error::signals 상태 push 3회 실패 — 이번 회차 상태가 저장되지 않았습니다"; exit 1; }
 
       - name: Send Discord notification
         if: always()
@@ -93,9 +94,9 @@ jobs:
         with:
           script: |
             const fs = require('fs');
-            const webhook = process.env.DISCORD_WEBHOOK;
-            if (!webhook) {
-              core.warning('DISCORD_WEBHOOK 이 비어 있어 알림을 건너뜁니다');
+            const webhook = (process.env.DISCORD_WEBHOOK || '').trim();
+            if (!webhook || !/^https?:\/\//i.test(webhook)) {
+              core.warning('DISCORD_WEBHOOK 이 비어 있거나 유효한 URL이 아니어 알림을 건너뜁니다');
               return;
             }
 
@@ -118,9 +119,12 @@ jobs:
             }
             if (cur.trim()) chunks.push(cur);
 
+            const userId = (process.env.DISCORD_USER_ID || '').trim();
+            const mention = userId ? `<@${userId}>\n` : '';
+
             for (let i = 0; i < chunks.length; i++) {
               const head = i === 0
-                ? `<@${process.env.DISCORD_USER_ID}>\n📊 **Market Signals Report**\n`
+                ? `${mention}📊 **Market Signals Report**\n`
                 : `(계속 ${i + 1}/${chunks.length})\n`;
               const res = await fetch(webhook, {
                 method: 'POST',
@@ -128,7 +132,7 @@ jobs:
                 body: JSON.stringify({content: head + '```\n' + chunks[i] + '```'})
               });
               if (!res.ok) {
-                core.setFailed(`Discord 전송 실패: HTTP \${res.status}`);
+                core.setFailed(`Discord 전송 실패: HTTP ${res.status}`);
                 break;
               }
             }
