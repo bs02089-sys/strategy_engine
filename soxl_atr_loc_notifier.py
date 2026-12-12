@@ -34,23 +34,35 @@ def build_message(
     bm_pct = plan["buy_factor"] * 100.0
     atr_pct = (ref_atr / ref_close * 100.0) if ref_close > 0 else 0.0
 
+    buy_qty = int(plan["buy_qty"])
+    buy_limit = float(plan["buy_limit"])
+    buy_actual_amount = round(buy_qty * buy_limit, 2)
+
+    sell_qty = int(plan["sell_qty"])
+    sell_limit = float(plan["sell_limit"])
+    sell_actual_amount = round(sell_qty * sell_limit, 2)
+
     lines = [
-        f"**[{ticker} ATR{cfg['atr_period']} {fill_label} 주문 계획]** ({ref_date})",
-        f"- 기준가(종가): `${ref_close:,.2f}` | ATR{cfg['atr_period']}: `${ref_atr:,.2f}` (`{atr_pct:.2f}%`)",
-        f"- 보유수량(N): `{int(state['shares_n']):,}주` | 운영현금(C): `${state['operating_cash_c']:,.2f}`",
-        f"- 기준선(B): `${plan['effective_baseline']:,.2f}` | 평단환산(E): `${plan['e_price']:,.2f}`",
-        f"- 현금건강도(H): `{health_pct:.1f}%` | 매수비율(BM): `{bm_pct:.1f}%` | 기준거래량(T): `${plan['tx_size']:,.2f}`",
+        f"[{ticker} ATR{cfg['atr_period']} {fill_label} 주문 계획] ({ref_date})",
+        f"- 전일 종가: ${ref_close:,.2f} | ATR{cfg['atr_period']}: ${ref_atr:,.2f} ({atr_pct:.2f}%)",
+        f"- 보유수량(N): {int(state['shares_n']):,}주 | 운영현금(C): ${state['operating_cash_c']:,.2f}",
+        f"- 기준선(B): ${plan['effective_baseline']:,.2f} | 평균가격(E): ${plan['e_price']:,.2f}",
+        f"- 현금건강도(H): {health_pct:.1f}% | 매수비율(BM): {bm_pct:.1f}% | 기준거래량(T): ${plan['tx_size']:,.2f}",
     ]
 
     if plan["day_one_qty"] > 0:
-        lines.append(f"- **Day One 매수 제안:** 시장가 약 `{plan['day_one_qty']:,}주`")
+        day_one_qty = int(plan["day_one_qty"])
+        day_one_amount = round(day_one_qty * ref_close, 2)
+        lines.append(f"- Day One 매수 제안: 시장가 약 {day_one_qty:,}주 (예산 ${day_one_amount:,.2f})")
+        lines.append(f"- 총예산: ${day_one_amount:,.2f}")
     else:
         lines.append(
-            f"- **매수 {fill_label}:** `{plan['buy_qty']:,}주` @ `${plan['buy_limit']:,.2f}` (예산 `${plan['buy_budget']:,.2f}`)"
+            f"- 매수 {fill_label}: {buy_qty:,}주 @ ${buy_limit:,.2f} (예산 ${buy_actual_amount:,.2f})"
         )
         lines.append(
-            f"- **매도 {fill_label}:** `{plan['sell_qty']:,}주` @ `${plan['sell_limit']:,.2f}` (예상수입 `${plan['income_if_sold']:,.2f}`)"
+            f"- 매도 {fill_label}: {sell_qty:,}주 @ ${sell_limit:,.2f} (매도금액 ${sell_actual_amount:,.2f})"
         )
+        lines.append(f"- 총예산: ${buy_actual_amount:,.2f}")
 
     for note in plan.get("notes", []):
         lines.append(f"  * 참고: {note}")
@@ -106,7 +118,11 @@ def main(argv: list[str] | None = None) -> None:
         raise RuntimeError(f"{cfg['ticker']} ATR{cfg['atr_period']} 계산 결과가 비어 있습니다.")
 
     latest = atr_df.iloc[-1]
-    ref_date = str(atr_df.index[-1].date()) if hasattr(atr_df.index[-1], "date") else str(atr_df.index[-1])
+    ref_date = (
+        str(atr_df.index[-1].date())
+        if hasattr(atr_df.index[-1], "date")
+        else str(atr_df.index[-1])
+    )
     ref_close = float(latest["Close"])
     ref_atr = float(latest["ATR"])
 
