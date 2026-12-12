@@ -19,9 +19,9 @@ from soxl_core_rules import (
 
 
 def partial_bar_warning(last_bar_date: date) -> Optional[str]:
-    """마지막 봉이 '오늘 장중 미완성 봉'이면 경고 문구를 돌려준다.
+    """마지막 봉이 '오늘 장중 미완성 봉'일 수 있으면 경고 문구를 돌려준다.
 
-    카드 기준은 '어제 종가·어제까지의 ATR' 이므로 장중에 실행하면 기준이 흔들린다.
+    카드 기준은 '확정된 종가·ATR' 이므로 장중 실행 시 기준이 달라질 수 있다.
     """
     try:
         from zoneinfo import ZoneInfo
@@ -29,7 +29,9 @@ def partial_bar_warning(last_bar_date: date) -> Optional[str]:
         now_et = datetime.now(ZoneInfo("America/New_York"))
     except Exception:
         return None
-    if last_bar_date == now_et.date() and now_et.hour < 16:
+
+    # 미국 정규장 시간대(월~금 09:30~16:00 ET 근방) 중 당일 봉이 잡힌 경우 경고
+    if last_bar_date == now_et.date() and now_et.weekday() < 5 and now_et.hour < 16:
         return (
             f"마지막 봉({last_bar_date})이 미국 장중 미완성 봉일 수 있습니다 — "
             "종가·ATR 이 확정되기 전이라 주문가가 달라질 수 있습니다 (장 마감 후 또는 개장 전에 실행 권장)"
@@ -38,17 +40,12 @@ def partial_bar_warning(last_bar_date: date) -> Optional[str]:
 
 
 def send_discord_notification(content: str, webhook_url: Optional[str] = None) -> bool:
-    """디스코드 웹훅으로 알림 메시지를 전송한다.
-
-    DISCORD_WEBHOOK 은 load_state_and_config() 내부의 load_dotenv() 를 통해
-    .env 파일 또는 OS/GitHub Actions 환경변수에서 로드된다.
-    """
+    """디스코드 웹훅으로 알림 메시지를 전송한다."""
     url = (webhook_url or os.getenv("DISCORD_WEBHOOK") or "").strip()
     if not url:
         print("ℹ️ DISCORD_WEBHOOK 이 설정되지 않아 디스코드 알림을 건너뜁니다.")
         return False
 
-    # 디스코드 메시지 길이 제한(2000자) 방어
     trimmed = content if len(content) <= 1990 else content[:1987] + "..."
 
     try:
@@ -80,9 +77,11 @@ def main() -> None:
     ref_close = float(df_atr["Close"].iloc[-1])
     ref_atr = float(df_atr["ATR"].iloc[-1])
 
+    shares_n = int(state["shares_n"]) if float(state["shares_n"]).is_integer() else float(state["shares_n"])
+
     plan = compute_order_levels(
         baseline_b=state["baseline_b"],
-        shares_n=state["shares_n"],
+        shares_n=shares_n,
         cash_c=state["operating_cash_c"],
         ref_close=ref_close,
         ref_atr=ref_atr,
@@ -101,9 +100,10 @@ def main() -> None:
     if warning:
         lines.append(f"⚠️ {warning}")
 
+    shares_fmt = f"{shares_n:,}" if isinstance(shares_n, int) else f"{shares_n:,.2f}"
     lines.extend([
         (
-            f"보유수량: {state['shares_n']:,.0f}주 | 운영현금: ${state['operating_cash_c']:,.2f}"
+            f"보유수량: {shares_fmt}주 | 운영현금: ${state['operating_cash_c']:,.2f}"
             f" | B: ${plan['effective_baseline']:,.2f} | 현금건강도 H: {plan['health'] * 100:.1f}%"
             f" | 매수계수 BM: {plan['buy_factor']:.2f}"
         ),
@@ -112,11 +112,14 @@ def main() -> None:
             f" | 매수예산: ${plan['buy_budget']:,.2f}"
         ),
         (
-            f"{label} 매수: ${plan['buy_limit']:,.2f} ({plan['buy_qty']:,}주) | "
+            f"🎯 {label} 매수: ${plan['buy_limit']:,.2f} ({plan['buy_qty']:,}주) | "
             f"{label} 매도: ${plan['sell_limit']:,.2f} ({plan['sell_qty']:,}주)"
         ),
         f"전량 체결 시 예상 수입(income): ${plan['income_if_sold']:,.2f}",
     ])
+
+    if "day_one_qty" in plan:
+        lines.append(f"초기 진입 참고(Day one): 약 {plan['day_one_qty']:,}주")
 
     for note in plan["notes"]:
         lines.append(f"※ {note}")
