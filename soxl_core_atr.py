@@ -5,7 +5,7 @@
 
 from datetime import date, datetime
 import os
-from typing import Optional
+from typing import Any, Dict, Optional
 
 import requests
 
@@ -58,6 +58,20 @@ def send_discord_notification(content: str, webhook_url: Optional[str] = None) -
         return False
 
 
+def compute_budgets(plan: Dict[str, Any]) -> tuple[float, float, float]:
+    """매수예산, 매도예산, 총예산을 계산한다."""
+    buy_budget = float(plan.get("buy_budget", 0.0))
+
+    # plan에 별도 sell_budget 키가 있으면 사용하고, 없으면 매도 지정가 × 매도 수량으로 계산
+    if plan.get("sell_budget") is not None:
+        sell_budget = float(plan["sell_budget"])
+    else:
+        sell_budget = float(plan["sell_limit"]) * float(plan["sell_qty"])
+
+    total_budget = buy_budget + sell_budget
+    return buy_budget, sell_budget, total_budget
+
+
 def main() -> None:
     state, cfg = load_state_and_config()
     raw_df = fetch_ohlc(str(cfg["ticker"]), str(cfg["lookback_period"]))
@@ -88,6 +102,8 @@ def main() -> None:
         cfg=cfg,
     )
 
+    buy_budget, sell_budget, total_budget = compute_budgets(plan)
+
     label = FILL_LABELS[cfg["fill_mode"]]
     base_label = "고정 기준선 Constant B" if cfg["use_constant_baseline"] else "기준선 B(상태 파일)"
 
@@ -101,6 +117,9 @@ def main() -> None:
         lines.append(f"⚠️ {warning}")
 
     shares_fmt = f"{shares_n:,}" if isinstance(shares_n, int) else f"{shares_n:,.2f}"
+    buy_qty_fmt = f"{int(plan['buy_qty']):,}" if float(plan["buy_qty"]).is_integer() else f"{float(plan['buy_qty']):,.2f}"
+    sell_qty_fmt = f"{int(plan['sell_qty']):,}" if float(plan["sell_qty"]).is_integer() else f"{float(plan['sell_qty']):,.2f}"
+
     lines.extend([
         (
             f"보유수량: {shares_fmt}주 | 운영현금: ${state['operating_cash_c']:,.2f}"
@@ -109,19 +128,17 @@ def main() -> None:
         ),
         (
             f"기준가(E): ${plan['e_price']:,.2f} | 거래규모(T): ${plan['tx_size']:,.2f}"
-            f" | 매수예산: ${plan['buy_budget']:,.2f}"
         ),
         (
-            f"🎯 {label} 매수: ${plan['buy_limit']:,.2f} ({plan['buy_qty']:,}주) | "
-            f"{label} 매도: ${plan['sell_limit']:,.2f} ({plan['sell_qty']:,}주)"
+            f"매수예산: ${buy_budget:,.2f} | 매도예산: ${sell_budget:,.2f} | 총예산: ${total_budget:,.2f}"
         ),
-        f"전량 체결 시 예상 수입(income): ${plan['income_if_sold']:,.2f}",
+        (
+            f"🎯 {label} 매수: ${plan['buy_limit']:,.2f} ({buy_qty_fmt}주) | "
+            f"{label} 매도: ${plan['sell_limit']:,.2f} ({sell_qty_fmt}주)"
+        ),
     ])
 
-    if "day_one_qty" in plan:
-        lines.append(f"초기 진입 참고(Day one): 약 {plan['day_one_qty']:,}주")
-
-    for note in plan["notes"]:
+    for note in plan.get("notes", []):
         lines.append(f"※ {note}")
 
     message = "\n".join(lines)
