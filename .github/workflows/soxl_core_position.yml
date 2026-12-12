@@ -27,7 +27,7 @@ jobs:
       - name: Run SOXL Core Position
         env:
           DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
-        run: python soxl_core_position.py
+        run: python soxl_core_atr.py
 
       - name: Commit and push updated soxl_portfolio_state.json
         run: |
