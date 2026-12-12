@@ -41,6 +41,7 @@ def build_message(
     sell_qty = int(plan["sell_qty"])
     sell_limit = float(plan["sell_limit"])
     sell_actual_amount = round(sell_qty * sell_limit, 2)
+    combined_amount = round(buy_actual_amount + sell_actual_amount, 2)
 
     lines = [
         f"[{ticker} ATR{cfg['atr_period']} {fill_label} 주문 계획] ({ref_date})",
@@ -64,7 +65,7 @@ def build_message(
         lines.append(
             f"- 매도 {fill_label}: ${sell_limit:,.2f}({sell_qty:,}주/${sell_actual_amount:,.2f})"
         )
-        lines.append(f"- 총예산: ${buy_actual_amount:,.2f}")
+        lines.append(f"- 총예산: ${combined_amount:,.2f}")
 
     for note in plan.get("notes", []):
         lines.append(f"  * 참고: {note}")
