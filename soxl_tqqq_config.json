@@ -1,7 +1,0 @@
-{
-  "_NOTE": "SOXL/TQQQ σ 도구 공용 설정 (JSON 주석 불가로 _NOTE 메타 키 사용). ① rolling_window = σ 계산 창(거래일) — 지표 정의는 이것과 sigma_multiplier 뿐이다. ② count_years = 신호 빈도 집계 창(년, soxl_tqqq_2sigma_count.py) — 향후 1년 거래 횟수 추정용. ③ 다운로드 기간은 설정이 아니라 코드의 STATS_DAYS(16년)로 고정 — 알림과 집계가 종목당 한 번 받은 같은 이력을 쓴다(예전 lookback_days 는 폐지, 남아 있어도 무시).",
-  "tickers": ["SOXL", "TQQQ"],
-  "rolling_window": 20,
-  "sigma_multiplier": 2.0,
-  "count_years": 1
-}
