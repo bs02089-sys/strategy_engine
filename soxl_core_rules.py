@@ -1,6 +1,6 @@
 """SOXL 코어 포지션(ATR) 공통 규칙.
 
-실전 주문 계획(soxl_core_atr.py)과 백테스트(soxl_atr_backtest.py)가 '같은 함수'를 써서
+실전 주문 계획(soxl_core_atr.py)과 백테스트(soxl_core_atr_backtest.py)가 '같은 함수'를 써서
 규칙이 두 곳에서 따로 어긋나는 일(예: 매수 테이퍼 식)이 없도록 한다.
 규칙을 바꿀 때는 이 파일만 고친다.
 """
