@@ -90,17 +90,12 @@ def _resolve_param_source(raw: dict[str, Any], strat: dict[str, Any]) -> dict[st
     """전략 파라미터 소스를 결정한다.
 
     우선순위:
-    1) strategy_config 안에 직접 정의된 값
-    2) 과거 호환용 legacy 리뷰 블록(있을 경우 fallback)
-    3) 최상위 raw 객체(fallback)
+    1) strategy_config 안에 직접 정의된 값   
+    2) 최상위 raw 객체(fallback)
     """
     merged: dict[str, Any] = {}
     if isinstance(raw, dict):
         merged.update(raw)
-
-    legacy_review = strat.get(LEGACY_REVIEW_BLOCK_KEY)
-    if isinstance(legacy_review, dict):
-        merged.update(legacy_review)
 
     merged.update(strat)
     return merged
