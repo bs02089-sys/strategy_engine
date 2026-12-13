@@ -22,7 +22,6 @@ except ImportError:
 
 STATE_FILE_PATH = Path("soxl_portfolio_state.json")
 ENV_FILE_PATH = Path(".env")
-LEGACY_REVIEW_BLOCK_KEY = ">>>_REVIEW_AFTER_1Y_OPTIMIZATION_<<<"
 DEFAULT_ATR_PERIOD = 14
 
 # 전략 카드 규칙
