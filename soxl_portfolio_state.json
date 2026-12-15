@@ -1,12 +1,12 @@
 {
   "SOXL": {
-    "baseline": 9968.4849,
+    "baseline": 9968.4900,
     "shares": 209,
-    "operating_cash": 12806.11
+    "operating_cash": 3512.02
   },
   "TQQQ": {
-    "baseline": 7255.36,
+    "baseline": 9129.87,
     "shares": 158,
-    "operating_cash": 3000.00
+    "operating_cash": 0.00
   }
 }
