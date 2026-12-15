@@ -267,7 +267,7 @@ def build_message(
         f"[{ticker} ATR{cfg['atr_period']} {fill_label} 주문 계획] ({plan_date})",
         f"- 전일 종가({ref_date}): ${ref_close:,.2f} | ATR{cfg['atr_period']}: ${ref_atr:,.2f} ({atr_pct:.2f}%)",
         f"- 보유수량(N): {int(state['shares']):,}주 | 운영현금(C): ${state['operating_cash']:,.2f}",
-        f"- 기준선(B): ${plan['effective_baseline']:,.2f} | 평균가격(E): ${plan['e_price']:,.2f}",
+        f"- 기준선(B=S×E): ${plan['effective_baseline']:,.2f} | 평균가격(E): ${plan['e_price']:,.2f}",
         f"- 현금건강도(H): {health_pct:.1f}% | 매수비율(BM): {bm_pct:.1f}%",
     ]
 
