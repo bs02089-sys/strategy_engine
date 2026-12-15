@@ -4,7 +4,7 @@ import vectorbt as vbt
 import yfinance as yf
 
 TICKER = "SOXL"
-PERIOD = "6y"
+PERIOD = "2y"
 ATR_PERIOD = 14
 MULTIPLIER_M = 0.50
 
