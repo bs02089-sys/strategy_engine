@@ -66,7 +66,7 @@ def fetch_soxl_daily(ticker: str = TICKER, period: str = PERIOD) -> pd.DataFrame
             atr_series[i] = curr_atr
 
     df["ATR14"] = atr_series
-    return df.dropna(subset=["ATR14"]).copy()
+    return df[df["ATR14"].notna()].copy()
 
 
 def simulate_pair_orders(
