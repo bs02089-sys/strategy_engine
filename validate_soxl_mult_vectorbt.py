@@ -82,8 +82,16 @@ def simulate_pair_orders(
     n = INIT_N
     c = INIT_C
 
+    first_close = float(df["Close"].iloc[0])
+    init_total_capital = round(c + (n * first_close), 2)
+
     order_sizes = pd.Series(0.0, index=df.index, dtype=float)
     order_prices = pd.Series(float("nan"), index=df.index, dtype=float)
+
+    # vectorbt에 초기 보유 수량(INIT_N)을 첫 봉 종가로 진입 반영
+    if n > 0:
+        order_sizes.iloc[0] = float(n)
+        order_prices.iloc[0] = first_close
 
     buy_fills = 0
     sell_fills = 0
@@ -142,6 +150,7 @@ def simulate_pair_orders(
 
     final_h_pct = round(min(1.0, max(0.0, c / b)) * 100.0, 1) if b > 0 else 0.0
     return order_sizes, order_prices, {
+        "init_capital": init_total_capital,
         "buy_fills": buy_fills,
         "sell_fills": sell_fills,
         "final_b": round(b, 2),
@@ -168,8 +177,7 @@ def main() -> None:
             close=close,
             size=sizes,
             price=exec_price,
-            init_cash=INIT_C,
-            init_position=INIT_N,
+            init_cash=meta["init_capital"],
             fees=0.0,
             freq="1D",
         )
