@@ -237,6 +237,53 @@ def _load_atr_with_fresh_check(ticker: str, cfg: dict[str, Any]) -> tuple[pd.Dat
     return atr_df, expected_date
 
 
+def _is_first_monday_of_month(target_date: date) -> bool:
+    """매월 첫째 주 월요일(1~7일 사이의 월요일)인지 확인한다."""
+    return target_date.weekday() == 0 and 1 <= target_date.day <= 7
+
+
+def _ping_state_path(state_file: Path) -> Path:
+    return state_file.resolve().parent / "soxl_ping_state.json"
+
+
+def _load_last_ping_date(ping_file: Path) -> date | None:
+    if not ping_file.exists():
+        return None
+    try:
+        data = json.loads(ping_file.read_text(encoding="utf-8"))
+        raw_dt = data.get("last_ping_date", "")
+        return date.fromisoformat(str(raw_dt)[:10]) if raw_dt else None
+    except Exception:
+        return None
+
+
+def _save_last_ping_date(ping_file: Path, ping_date: date) -> None:
+    ping_file.write_text(
+        json.dumps({"last_ping_date": ping_date.isoformat()}, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+
+
+def should_send_monthly_ping(
+    today: date,
+    state_file: Path,
+    force_ping: bool = False,
+) -> tuple[bool, Path]:
+    """매월 첫째 주 월요일에 한 번만 ping을 보낼지 결정한다."""
+    ping_file = _ping_state_path(state_file)
+    if force_ping:
+        return True, ping_file
+
+    if not _is_first_monday_of_month(today):
+        return False, ping_file
+
+    last_ping = _load_last_ping_date(ping_file)
+    if last_ping is not None and last_ping.year == today.year and last_ping.month == today.month:
+        return False, ping_file
+
+    return True, ping_file
+
+
 def build_message(
     state: dict[str, Any],
     cfg: dict[str, Any],
@@ -355,13 +402,19 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="디스코드로 발송하지 않고 콘솔에만 출력",
     )
+    parser.add_argument(
+        "--force-ping",
+        action="store_true",
+        help="날짜 조건과 무관하게 ping 메시지를 1회 테스트 발송",
+    )
     return parser.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> None:
     args = parse_args(argv)
     entries = extract_ticker_entries(args.state_file)
-    plan_date = date.today().isoformat()
+    today_kst = datetime.now(ZoneInfo("Asia/Seoul")).date()
+    plan_date = today_kst.isoformat()
     messages: list[str] = []
     combined_budget = 0.0
 
@@ -408,6 +461,17 @@ def main(argv: list[str] | None = None) -> None:
         messages[-1] = f"{messages[-1]}\n{summary_line}"
         print(summary_line)
 
+    send_ping, ping_file = should_send_monthly_ping(
+        today=today_kst,
+        state_file=args.state_file,
+        force_ping=args.force_ping,
+    )
+    ping_msg = f"🏓 ping ({plan_date} - 매월 첫째 주 월요일 서버 활성 유지)"
+
+    if send_ping:
+        messages.append(ping_msg)
+        print(ping_msg)
+
     if args.dry_run:
         print("\n[--dry-run] 디스코드 발송을 건너뛰었습니다.")
         return
@@ -421,6 +485,8 @@ def main(argv: list[str] | None = None) -> None:
         return
 
     send_discord_messages(webhook_url, messages)
+    if send_ping:
+        _save_last_ping_date(ping_file, today_kst)
     print("\n디스코드 알림을 전송했습니다.")
 
 
