@@ -1,4 +1,4 @@
-"""SOXL ATR14 LOC 주문 계획 계산 및 디스코드 알림 스크립트."""
+"""SOXL/TQQQ ATR14 LOC 주문 계획 계산 및 디스코드 알림 스크립트."""
 
 from __future__ import annotations
 
@@ -25,6 +25,8 @@ WEBHOOK_ENV_KEYS = (
     "DISCORD_WEBHOOK_URL",
     "SOXL_DISCORD_WEBHOOK_URL",
 )
+
+DISCORD_MAX_CHARS = 1950
 
 
 def _read_env_key_from_file(env_path: Path, target_key: str) -> str:
@@ -88,6 +90,46 @@ def resolve_webhook_url(state_file: Path = STATE_FILE_PATH) -> str:
     return ""
 
 
+def extract_ticker_entries(state_path: Path) -> list[tuple[str, dict[str, Any], dict[str, Any]]]:
+    """다중 종목 JSON에서 (ticker, pos_state, cfg) 목록을 추출한다."""
+    if not state_path.exists():
+        raise FileNotFoundError(f"상태 파일을 찾을 수 없습니다: {state_path}")
+
+    raw = json.loads(state_path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError("상태 JSON 최상위는 객체(dict)여야 합니다.")
+
+    entries: list[tuple[str, dict[str, Any], dict[str, Any]]] = []
+    for ticker_key, pos_data in raw.items():
+        if not isinstance(pos_data, dict):
+            continue
+        ticker = str(ticker_key).upper()
+        temp_path = state_path.parent / f"._tmp_state_{ticker.lower()}.json"
+        merged_payload: dict[str, Any] = {
+            "ticker": ticker,
+            "baseline": pos_data["baseline"],
+            "shares": pos_data["shares"],
+            "operating_cash": pos_data["operating_cash"],
+        }
+        if isinstance(pos_data.get("strategy_config"), dict):
+            merged_payload["strategy_config"] = pos_data["strategy_config"]
+
+        try:
+            temp_path.write_text(json.dumps(merged_payload, ensure_ascii=False), encoding="utf-8")
+            pos_state, cfg = load_state_and_config(temp_path)
+        finally:
+            if temp_path.exists():
+                temp_path.unlink()
+
+        pos_state["ticker"] = ticker
+        cfg["ticker"] = ticker
+        entries.append((ticker, pos_state, cfg))
+
+    if not entries:
+        raise ValueError("상태 JSON에서 유효한 종목 데이터를 찾지 못했습니다.")
+    return entries
+
+
 def build_message(
     state: dict[str, Any],
     cfg: dict[str, Any],
@@ -114,7 +156,7 @@ def build_message(
     lines = [
         f"[{ticker} ATR{cfg['atr_period']} {fill_label} 주문 계획] ({ref_date})",
         f"- 전일 종가: ${ref_close:,.2f} | ATR{cfg['atr_period']}: ${ref_atr:,.2f} ({atr_pct:.2f}%)",
-        f"- 보유수량(N): {int(state['shares_n']):,}주 | 운영현금(C): ${state['operating_cash_c']:,.2f}",
+        f"- 보유수량(N): {int(state['shares']):,}주 | 운영현금(C): ${state['operating_cash']:,.2f}",
         f"- 기준선(B): ${plan['effective_baseline']:,.2f} | 평균가격(E): ${plan['e_price']:,.2f}",
         f"- 현금건강도(H): {health_pct:.1f}% | 매수비율(BM): {bm_pct:.1f}%",
     ]
@@ -163,8 +205,29 @@ def send_discord_webhook(webhook_url: str, content: str, timeout: float = 10.0) 
         raise RuntimeError(f"디스코드 네트워크 오류: {exc.reason}") from exc
 
 
+def send_discord_messages(webhook_url: str, messages: list[str], timeout: float = 10.0) -> None:
+    """여러 종목 메시지를 디스코드 2,000자 제한에 맞춰 순차 전송한다."""
+    chunks: list[str] = []
+    current = ""
+
+    for msg in messages:
+        candidate = msg if not current else f"{current}\n\n{msg}"
+        if len(candidate) <= DISCORD_MAX_CHARS:
+            current = candidate
+        else:
+            if current:
+                chunks.append(current)
+            current = msg
+
+    if current:
+        chunks.append(current)
+
+    for chunk in chunks:
+        send_discord_webhook(webhook_url, chunk, timeout=timeout)
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="SOXL ATR14 LOC 주문 계획 알림기")
+    parser = argparse.ArgumentParser(description="SOXL/TQQQ ATR14 LOC 주문 계획 알림기")
     parser.add_argument(
         "--state-file",
         type=Path,
@@ -181,36 +244,40 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> None:
     args = parse_args(argv)
-    state, cfg = load_state_and_config(args.state_file)
+    entries = extract_ticker_entries(args.state_file)
+    messages: list[str] = []
 
-    raw_df = fetch_ohlc(cfg["ticker"], cfg["lookback_period"])
-    atr_df = attach_wilder_atr(raw_df, cfg["atr_period"])
-    if atr_df.empty:
-        raise RuntimeError(f"{cfg['ticker']} ATR{cfg['atr_period']} 계산 결과가 비어 있습니다.")
+    for ticker, state, cfg in entries:
+        raw_df = fetch_ohlc(ticker, cfg["lookback_period"])
+        atr_df = attach_wilder_atr(raw_df, cfg["atr_period"])
+        if atr_df.empty:
+            raise RuntimeError(f"{ticker} ATR{cfg['atr_period']} 계산 결과가 비어 있습니다.")
 
-    latest = atr_df.iloc[-1]
-    ref_date = (
-        str(atr_df.index[-1].date())
-        if hasattr(atr_df.index[-1], "date")
-        else str(atr_df.index[-1])
-    )
-    ref_close = float(latest["Close"])
-    ref_atr = float(latest["ATR"])
+        latest = atr_df.iloc[-1]
+        ref_date = (
+            str(atr_df.index[-1].date())
+            if hasattr(atr_df.index[-1], "date")
+            else str(atr_df.index[-1])
+        )
+        ref_close = float(latest["Close"])
+        ref_atr = float(latest["ATR"])
 
-    plan = compute_order_levels(
-        baseline_b=state["baseline_b"],
-        shares_n=state["shares_n"],
-        cash_c=state["operating_cash_c"],
-        ref_close=ref_close,
-        ref_atr=ref_atr,
-        cfg=cfg,
-    )
+        plan = compute_order_levels(
+            baseline=state["baseline"],
+            shares=state["shares"],
+            cash=state["operating_cash"],
+            ref_close=ref_close,
+            ref_atr=ref_atr,
+            cfg=cfg,
+        )
 
-    message = build_message(state, cfg, ref_date, ref_close, ref_atr, plan)
-    print(message)
+        msg = build_message(state, cfg, ref_date, ref_close, ref_atr, plan)
+        messages.append(msg)
+        print(msg)
+        print("-" * 50)
 
     if args.dry_run:
-        print("\n[--dry-run] 디스코드 발송을 건너뛰었습니다.")
+        print("[--dry-run] 디스코드 발송을 건너뛰었습니다.")
         return
 
     webhook_url = resolve_webhook_url(args.state_file)
@@ -221,7 +288,7 @@ def main(argv: list[str] | None = None) -> None:
         )
         return
 
-    send_discord_webhook(webhook_url, message)
+    send_discord_messages(webhook_url, messages)
     print("\n디스코드 알림을 전송했습니다.")
 
 

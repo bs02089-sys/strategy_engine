@@ -64,11 +64,10 @@ def load_dotenv(env_path: Path = ENV_FILE_PATH) -> None:
                 os.environ[key] = val
 
 
-def _first_present(raw: dict[str, Any], *keys: str) -> Any:
-    for key in keys:
-        if raw.get(key) is not None:
-            return raw[key]
-    raise KeyError(f"설정 파일에 필요한 값이 없습니다: {' 또는 '.join(keys)}")
+def _require_key(raw: dict[str, Any], key: str) -> Any:
+    if raw.get(key) is None:
+        raise KeyError(f"설정 파일에 필요한 값이 없습니다: {key}")
+    return raw[key]
 
 
 def _require_dict(parent: dict[str, Any], key: str) -> dict[str, Any]:
@@ -90,7 +89,7 @@ def _resolve_param_source(raw: dict[str, Any], strat: dict[str, Any]) -> dict[st
     """전략 파라미터 소스를 결정한다.
 
     우선순위:
-    1) strategy_config 안에 직접 정의된 값   
+    1) strategy_config 안에 직접 정의된 값
     2) 최상위 raw 객체(fallback)
     """
     merged: dict[str, Any] = {}
@@ -114,9 +113,9 @@ def load_state_and_config(path: Path = STATE_FILE_PATH) -> tuple[dict[str, Any],
         raise ValueError(f"설정 파일 최상위 구조가 JSON 객체가 아닙니다: {path}")
 
     state = {
-        "baseline_b": float(_first_present(raw, "baseline", "baseline_b")),
-        "shares_n": float(_first_present(raw, "shares", "shares_n")),
-        "operating_cash_c": float(_first_present(raw, "operating_cash", "operating_cash_c")),
+        "baseline": float(_require_key(raw, "baseline")),
+        "shares": float(_require_key(raw, "shares")),
+        "operating_cash": float(_require_key(raw, "operating_cash")),
     }
 
     strat = _require_dict(raw, "strategy_config")
@@ -136,9 +135,9 @@ def load_state_and_config(path: Path = STATE_FILE_PATH) -> tuple[dict[str, Any],
         "ticker": str(ticker_val).strip().upper(),
         "lookback_period": str(params.get("lookback_period", "2y")),
         "atr_period": atr_period,
-        "buy_atr_mult": float(_first_present(params, "buy_atr_mult")),
-        "sell_atr_mult": float(_first_present(params, "sell_atr_mult")),
-        "multiplier_m": float(_first_present(params, "multiplier_m")),
+        "buy_atr_mult": float(_require_key(params, "buy_atr_mult")),
+        "sell_atr_mult": float(_require_key(params, "sell_atr_mult")),
+        "multiplier_m": float(_require_key(params, "multiplier_m")),
         "use_constant_baseline": use_constant,
         "baseline_target": float(params.get("baseline_target", 0.0)),
         "b_raise_pct": float(params.get("b_raise_pct", DEFAULT_B_RAISE_PCT)),
@@ -225,16 +224,16 @@ def attach_wilder_atr(raw_df: pd.DataFrame, atr_period: int) -> pd.DataFrame:
 # 주문 규칙 (카드)
 # ─────────────────────────────────────────────
 
-def effective_baseline(baseline_b: float, cfg: dict[str, Any]) -> float:
+def effective_baseline(baseline: float, cfg: dict[str, Any]) -> float:
     """고정 기준선은 use_constant_baseline 이 켜져 있고 baseline_target > 0 일 때만 사용."""
     if cfg.get("use_constant_baseline") and float(cfg.get("baseline_target", 0.0)) > 0:
         return float(cfg["baseline_target"])
-    return float(baseline_b)
+    return float(baseline)
 
 
-def compute_health(cash_c: float, base: float) -> float:
+def compute_health(cash: float, base: float) -> float:
     """운영현금 건강도 H = min(100%, C ÷ Ops Target). Ops Target = B."""
-    return min(1.0, max(0.0, cash_c / base)) if base > 0 else 0.0
+    return min(1.0, max(0.0, cash / base)) if base > 0 else 0.0
 
 
 def buy_factor(health: float) -> float:
@@ -248,9 +247,9 @@ def income_for_sale(proceeds: float, health: float) -> float:
 
 
 def compute_order_levels(
-    baseline_b: float,
-    shares_n: float,
-    cash_c: float,
+    baseline: float,
+    shares: float,
+    cash: float,
     ref_close: float,
     ref_atr: float,
     cfg: dict[str, Any],
@@ -262,9 +261,9 @@ def compute_order_levels(
 
     safe_close = max(0.0, float(ref_close))
     safe_atr = max(0.0, float(ref_atr))
-    safe_cash = max(0.0, float(cash_c))
+    safe_cash = max(0.0, float(cash))
 
-    base = effective_baseline(baseline_b, cfg)
+    base = effective_baseline(baseline, cfg)
     atr_pct = (safe_atr / safe_close) if safe_close > 0 else 0.0
     tx_size = round(base * atr_pct * mult_m, 2)
     health = compute_health(safe_cash, base)
@@ -272,7 +271,7 @@ def compute_order_levels(
     buy_budget = round(tx_size * bm, 2)
 
     plan: dict[str, Any] = {
-        "state_baseline_b": round(float(baseline_b), 2),
+        "state_baseline": round(float(baseline), 2),
         "effective_baseline": round(base, 2),
         "health": health,
         "buy_factor": bm,
@@ -288,7 +287,7 @@ def compute_order_levels(
         "notes": [],
     }
 
-    if shares_n <= 0:
+    if shares <= 0:
         day_one_qty = int(math.floor(base / safe_close)) if safe_close > 0 else 0
         plan["day_one_qty"] = day_one_qty
         plan["notes"].append(
@@ -296,7 +295,7 @@ def compute_order_levels(
         )
         return plan
 
-    e_price = base / shares_n
+    e_price = base / shares
     plan["e_price"] = round(e_price, 2)
 
     raw_buy_limit = e_price - buy_mult * safe_atr
@@ -315,7 +314,7 @@ def compute_order_levels(
     sell_limit = round(e_price + sell_mult * safe_atr, 2)
     plan["sell_limit"] = sell_limit
     if sell_limit > 0:
-        plan["sell_qty"] = min(int(math.floor(shares_n)), int(math.floor(tx_size / sell_limit)))
+        plan["sell_qty"] = min(int(math.floor(shares)), int(math.floor(tx_size / sell_limit)))
     plan["income_if_sold"] = round(income_for_sale(plan["sell_qty"] * sell_limit, health), 2)
 
     return plan
