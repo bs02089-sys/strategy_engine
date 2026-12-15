@@ -404,7 +404,7 @@ def main(argv: list[str] | None = None) -> None:
         print("-" * 50)
 
     if len(entries) > 1:
-        summary_line = f"통합예산: ${combined_budget:,.2f}"
+        summary_line = f"📌통합예산: ${combined_budget:,.2f}"
         messages[-1] = f"{messages[-1]}\n{summary_line}"
         print(summary_line)
 
