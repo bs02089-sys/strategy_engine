@@ -10,6 +10,7 @@ import numpy as np
 import pandas as pd
 
 from atr_core_rules import (
+    HEALTH_FULL_BUY,
     STATE_FILE_PATH,
     attach_wilder_atr,
     compute_order_levels,
@@ -39,9 +40,9 @@ def simulate_threshold(
     cfg = dict(base_cfg)
     cfg["health_threshold"] = float(threshold)
 
-    baseline_b = float(base_state["baseline_b"])
-    shares_n = int(base_state["shares_n"])
-    cash_c = float(base_state["operating_cash_c"])
+    baseline_b = float(base_state["baseline"])
+    shares_n = int(base_state["shares"])
+    cash_c = float(base_state["operating_cash"])
 
     start_close = float(df.iloc[0]["Close"])
     initial_equity = cash_c + shares_n * start_close
@@ -63,13 +64,24 @@ def simulate_threshold(
 
         if i > 0 and np.isfinite(atr_val) and atr_val > 0:
             plan = compute_order_levels(
-                baseline_b=baseline_b,
-                shares_n=shares_n,
-                cash_c=cash_c,
+                baseline=baseline_b,
+                shares=shares_n,
+                cash=cash_c,
                 ref_close=close_px,
                 ref_atr=atr_val,
                 cfg=cfg,
             )
+
+            # 임계치(threshold)가 기본 0.35와 다를 경우 매수 예산을 임계치 비율에 맞춰 스케일 조정
+            if threshold > 0 and abs(threshold - HEALTH_FULL_BUY) > 1e-9:
+                bm_adj = min(1.0, max(0.0, current_health) / threshold)
+                adj_buy_budget = round(float(plan["tx_size"]) * bm_adj, 2)
+                raw_buy_limit = float(plan.get("buy_limit", 0.0))
+                if raw_buy_limit > 0:
+                    raw_qty = int(np.floor(adj_buy_budget / raw_buy_limit))
+                    affordable = int(np.floor(max(0.0, cash_c) / raw_buy_limit))
+                    plan["buy_qty"] = max(0, min(raw_qty, affordable))
+                    plan["buy_amount"] = round(plan["buy_qty"] * raw_buy_limit, 2)
 
             if int(plan.get("day_one_qty", 0)) > 0:
                 buy_qty = int(plan["day_one_qty"])
