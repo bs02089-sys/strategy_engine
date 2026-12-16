@@ -13,7 +13,10 @@ from typing import Any
 from urllib import request
 from zoneinfo import ZoneInfo
 
+import functools
+
 import pandas as pd
+import pandas_market_calendars as mcal
 import yfinance as yf
 
 from atr_core_rules import (
@@ -32,22 +35,28 @@ from atr_core_rules import (
 ET_TZ = ZoneInfo("America/New_York")
 KST_TZ = ZoneInfo("Asia/Seoul")
 DEFAULT_DISCORD_TIMEOUT = 15.0
+_NYSE_CALENDAR = mcal.get_calendar("NYSE")
+
+
+@functools.lru_cache(maxsize=32)
+def _last_market_day(on_or_before: date) -> date:
+    """NYSE 기준 on_or_before 이하의 마지막 거래일 (주말·미국 휴장일 제외)."""
+    days = _NYSE_CALENDAR.valid_days(
+        start_date=(on_or_before - timedelta(days=20)).isoformat(),
+        end_date=on_or_before.isoformat(),
+    )
+    if len(days) == 0:
+        raise RuntimeError(f"NYSE 거래일을 찾지 못했습니다: {on_or_before}")
+    return date.fromisoformat(str(days[-1])[:10])
 
 
 def expected_latest_trading_date(now_kst: datetime | None = None) -> date:
     """현재 시각 기준으로 확정되었어야 할 가장 최근 미국 정규장 거래일을 반환한다."""
     now_et = (now_kst or datetime.now(KST_TZ)).astimezone(ET_TZ)
     d = now_et.date()
-
-    while d.weekday() >= 5:
-        d -= timedelta(days=1)
-
     if now_et.time() < time(16, 0):
         d -= timedelta(days=1)
-        while d.weekday() >= 5:
-            d -= timedelta(days=1)
-
-    return d
+    return _last_market_day(d)
 
 
 def _latest_fast_price(ticker: str) -> float | None:
