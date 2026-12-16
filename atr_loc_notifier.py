@@ -15,19 +15,33 @@ import pandas as pd
 import yfinance as yf
 
 from atr_core_rules import (
-    DEFAULT_ENV_PATH,
     STATE_FILE_PATH,
     attach_wilder_atr,
     compute_portfolio_plans,
     format_discord_messages,
-    load_env_file,
     load_portfolio_entries,
     send_discord_message,
 )
 
 ET_TZ = ZoneInfo("America/New_York")
 KST_TZ = ZoneInfo("Asia/Seoul")
+DEFAULT_ENV_PATH = Path(".env")
 DEFAULT_DISCORD_TIMEOUT = 15.0
+
+
+def load_env_file(env_path: Path) -> None:
+    """지정된 .env 파일에서 KEY=VALUE 환경변수를 읽어 os.environ에 반영한다."""
+    if env_path is None or not env_path.exists():
+        return
+    for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip().strip('"').strip("'")
+        if key and key not in os.environ:
+            os.environ[key] = value
 
 
 def expected_latest_trading_date(now_kst: datetime | None = None) -> date:
@@ -177,10 +191,6 @@ def inject_date_metadata_into_messages(
             if is_stale and f"[{ticker} " in new_msg:
                 warn_line = f"  * 주의: 일봉 최신일({as_of_date}) 지연으로 보조 시세 반영됨"
                 if warn_line not in new_msg:
-                    new_msg = new_msg.replace(
-                        f"- 전일 종가({as_of_date}):",
-                        f"- 전일 종가({as_of_date}):",
-                    )
                     lines = new_msg.splitlines()
                     for idx, line in enumerate(lines):
                         if line.startswith(f"[{ticker} "):
