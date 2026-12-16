@@ -38,6 +38,35 @@ def _get_val(obj: Any, key: str, default: Any = None) -> Any:
     return getattr(obj, key, default)
 
 
+def _extract_combined_budget(combined_budget: Any, enriched_plans: list[dict[str, Any]]) -> float:
+    """combined_budget이 float/int 또는 dict로 반환될 때 통합예산 금액을 안전하게 추출한다."""
+    if isinstance(combined_budget, (int, float)):
+        return float(combined_budget)
+
+    if isinstance(combined_budget, dict):
+        for key in (
+            "combined_budget",
+            "total_budget",
+            "budget",
+            "total",
+            "amount",
+            "sum",
+        ):
+            val = combined_budget.get(key)
+            if isinstance(val, (int, float)):
+                return float(val)
+
+        numeric_vals = [
+            float(v)
+            for v in combined_budget.values()
+            if isinstance(v, (int, float))
+        ]
+        if numeric_vals:
+            return sum(numeric_vals)
+
+    return sum(float(_get_val(p, "total_budget", 0.0)) for p in enriched_plans)
+
+
 def load_env_file(env_path: Path) -> None:
     """지정된 .env 파일에서 KEY=VALUE 환경변수를 읽어 os.environ에 반영한다."""
     if env_path is None or not env_path.exists():
@@ -243,7 +272,7 @@ def _format_single_plan(plan: Any, generated_str: str) -> str:
 
 def format_discord_messages(
     plans: list[Any],
-    combined_budget: float,
+    combined_budget: Any,
     market_map: dict[str, dict[str, Any]],
     generated_at_kst: datetime,
 ) -> list[str]:
@@ -266,10 +295,11 @@ def format_discord_messages(
         item["is_stale"] = bool(m_info.get("is_stale", False))
         enriched_plans.append(item)
 
+    budget_val = _extract_combined_budget(combined_budget, enriched_plans)
     sep = "-" * 50
     blocks = [_format_single_plan(p, generated_str) for p in enriched_plans]
     body = f"\n{sep}\n".join(blocks)
-    summary = f"{body}\n📌통합예산: ${combined_budget:,.2f}"
+    summary = f"{body}\n📌통합예산: ${budget_val:,.2f}"
     return [summary]
 
 
