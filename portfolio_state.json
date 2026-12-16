@@ -15,7 +15,7 @@
     "baseline": 9129.87,
     "shares": 158,
     "operating_cash": 3000.00,
-    "buy_atr_mult": 1.5,
+    "buy_atr_mult": 1.25,
     "sell_atr_mult": 1.5,
     "multiplier_m": 0.50,
     "execution_mode": "loc",
