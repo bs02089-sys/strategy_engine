@@ -180,7 +180,6 @@ def _format_single_item(item: dict[str, Any], generated_str: str) -> str:
 
     health_pct = float(plan.get("health", 0.0)) * 100.0
     bm_pct = float(plan.get("buy_factor", 0.0)) * 100.0
-    tx_size = float(plan.get("tx_size", 0.0))
 
     buy_limit = float(plan.get("buy_limit", 0.0))
     buy_qty = int(plan.get("buy_qty", 0))
@@ -198,7 +197,7 @@ def _format_single_item(item: dict[str, Any], generated_str: str) -> str:
         f"- 전일 종가({close_date}): ${close_px:,.2f} | ATR14: ${atr_val:,.2f} ({atr_pct:.2f}%)",
         f"- 보유수량(N): {shares:,}주 | 운영현금(C): ${cash:,.2f}",
         f"- 기준선(B): ${baseline:,.2f} | 균형가(E): ${eq_price:,.2f}",
-        f"- 현금건강도(H): {health_pct:.1f}% | 매수비율(BM): {bm_pct:.1f}% | 목표거래(T): ${tx_size:,.2f}",
+        f"- 현금건강도(H): {health_pct:.1f}% | 매수비율(BM): {bm_pct:.1f}%",
         f"- 매수 {fill_label}: ${buy_limit:,.2f}({buy_qty:,}주/${buy_amt:,.2f})",
         f"- 매도 {fill_label}: ${sell_limit:,.2f}({sell_qty:,}주/${sell_amt:,.2f}) | 예상수입: ${est_income:,.2f}",
         f"- 총예산: ${total_budget:,.2f}",
