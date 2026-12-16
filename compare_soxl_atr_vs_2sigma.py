@@ -1,7 +1,7 @@
 import numpy as np
 import pandas as pd
 
-from soxl_core_rules import (
+from atr_core_rules import (
     attach_wilder_atr,
     compute_order_levels,
     fetch_ohlc,
