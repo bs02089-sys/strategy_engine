@@ -1,7 +1,7 @@
-"""SOXL 코어 포지션(ATR) 공통 규칙.
+"""SOXL/다중 종목 코어 포지션(ATR) 공통 규칙.
 
 실전 주문 계획(soxl_core_atr.py), 알림기(soxl_atr_loc_notifier.py),
-백테스트(soxl_core_atr_backtest.py)가 동일한 핵심 계산 함수를 사용한다.
+백테스트(soxl_core_atr_backtest.py)가 동일한 다중 종목 핵심 계산 함수를 사용한다.
 """
 
 from __future__ import annotations
@@ -9,8 +9,11 @@ from __future__ import annotations
 import json
 import math
 import os
+from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 import yfinance as yf
@@ -28,15 +31,15 @@ DEFAULT_ATR_PERIOD = 14
 HEALTH_FULL_BUY = 0.35      # Buy factor BM = min(1, H ÷ 35%)
 HEALTH_INCOME_MIN = 0.50    # 건강도 50% 미만이면 수입(income) 없음
 INCOME_RATE = 0.50          # income = 매도대금 × 50% × H
-BASELINE_GROWTH = 0.10      # 매수 후 B += 매수금액 × 10% (고정 기준선이 꺼져 있을 때)
 
 FILL_LABELS = {"loc": "LOC", "limit": "지정가"}
 
-# 백테스트 전용 기준선 변형 기본값
-DEFAULT_B_RAISE_PCT = 0.10
-DEFAULT_HYBRID_KEEP_RAISED_B = True
-DEFAULT_HYBRID_MIN_HEALTH = 0.50
-DEFAULT_HYBRID_MAX_RAISES = 5
+
+@dataclass
+class TickerEntry:
+    ticker: str
+    state: dict[str, Any]
+    cfg: dict[str, Any]
 
 
 # ─────────────────────────────────────────────
@@ -45,14 +48,20 @@ DEFAULT_HYBRID_MAX_RAISES = 5
 
 def load_dotenv(env_path: Path = ENV_FILE_PATH) -> None:
     """.env 의 값을 환경변수로 읽는다. 이미 설정된 환경변수가 우선한다."""
+    candidates = [
+        env_path,
+        Path(__file__).resolve().parent / ".env",
+        Path.cwd() / ".env",
+    ]
+    target_path = next((p for p in candidates if p.is_file()), None)
+    if target_path is None:
+        return
+
     if _external_load_dotenv is not None:
-        _external_load_dotenv(dotenv_path=env_path, override=False)
+        _external_load_dotenv(dotenv_path=target_path, override=False)
         return
 
-    if not env_path.exists():
-        return
-
-    with env_path.open("r", encoding="utf-8") as f:
+    with target_path.open("r", encoding="utf-8") as f:
         for raw_line in f:
             line = raw_line.strip()
             if not line or line.startswith("#") or "=" not in line:
@@ -64,17 +73,11 @@ def load_dotenv(env_path: Path = ENV_FILE_PATH) -> None:
                 os.environ[key] = val
 
 
-def _require_key(raw: dict[str, Any], key: str) -> Any:
+def _require_key(raw: dict[str, Any], key: str, context: str = "") -> Any:
     if raw.get(key) is None:
-        raise KeyError(f"설정 파일에 필요한 값이 없습니다: {key}")
+        prefix = f"[{context}] " if context else ""
+        raise KeyError(f"{prefix}설정 파일에 필요한 값이 없습니다: {key}")
     return raw[key]
-
-
-def _require_dict(parent: dict[str, Any], key: str) -> dict[str, Any]:
-    val = parent.get(key)
-    if not isinstance(val, dict):
-        raise KeyError(f"설정 파일에 필수 객체(dict)가 없거나 올바르지 않습니다: {key}")
-    return val
 
 
 def parse_fill_mode(value: Any) -> str:
@@ -85,22 +88,67 @@ def parse_fill_mode(value: Any) -> str:
     return mapping[key]
 
 
-def _resolve_param_source(raw: dict[str, Any], strat: dict[str, Any]) -> dict[str, Any]:
-    """전략 파라미터 소스를 결정한다.
+def _parse_ticker_entry(
+    raw: dict[str, Any],
+    default_ticker: str | None = None,
+) -> TickerEntry:
+    """단일 종목 블록(state + strategy_config)을 파싱한다."""
+    strat = raw.get("strategy_config")
+    params: dict[str, Any] = dict(raw)
+    if isinstance(strat, dict):
+        params.update(strat)
 
-    우선순위:
-    1) strategy_config 안에 직접 정의된 값
-    2) 최상위 raw 객체(fallback)
+    ticker_val = params.get("ticker") or default_ticker
+    if not ticker_val:
+        raise KeyError("설정 파일에 필요한 값이 없습니다: ticker")
+    ticker = str(ticker_val).strip().upper()
+
+    atr_period = int(params.get("atr_period", DEFAULT_ATR_PERIOD))
+    if atr_period <= 0:
+        raise ValueError(f"[{ticker}] atr_period 는 1 이상의 정수여야 합니다: {atr_period}")
+
+    multiplier_raw = params.get("multiplier_m", params.get("trade_multiplier"))
+    if multiplier_raw is None:
+        multiplier_m = 0.50
+    else:
+        multiplier_m = float(multiplier_raw)
+
+    if multiplier_m <= 0:
+        raise ValueError(f"[{ticker}] multiplier_m 은 0보다 커야 합니다: {multiplier_m}")
+
+    state: dict[str, Any] = {
+        "ticker": ticker,
+        "baseline": float(_require_key(raw, "baseline", ticker)),
+        "shares": int(float(_require_key(raw, "shares", ticker))),
+        "operating_cash": float(_require_key(raw, "operating_cash", ticker)),
+    }
+
+    use_constant = bool(params.get("use_constant_baseline", False))
+    cfg: dict[str, Any] = {
+        "ticker": ticker,
+        "lookback_period": str(params.get("lookback_period", "2y")),
+        "atr_period": atr_period,
+        "buy_atr_mult": float(_require_key(params, "buy_atr_mult", ticker)),
+        "sell_atr_mult": float(_require_key(params, "sell_atr_mult", ticker)),
+        "multiplier_m": multiplier_m,
+        "use_constant_baseline": use_constant,
+        "baseline_target": float(params.get("baseline_target", 0.0)),
+        "keep_min_one_share": bool(params.get("keep_min_one_share", True)),
+        "fill_mode": parse_fill_mode(
+            params.get("execution_mode", params.get("fill_mode", "loc"))
+        ),
+    }
+    cfg["baseline_mode"] = "constant" if cfg["use_constant_baseline"] else "card"
+    return TickerEntry(ticker=ticker, state=state, cfg=cfg)
+
+
+def load_portfolio_entries(path: Path = STATE_FILE_PATH) -> list[TickerEntry]:
+    """다중 종목 포트폴리오 JSON을 로드한다.
+
+    지원 형식:
+    1) 다중 종목 형식: {"SOXL": {...}, "TQQQ": {...}}
+    2) 단일 종목 형식: {"baseline": ..., "shares": ..., "operating_cash": ..., "strategy_config": {...}}
     """
-    merged: dict[str, Any] = {}
-    if isinstance(raw, dict):
-        merged.update(raw)
-
-    merged.update(strat)
-    return merged
-
-
-def load_state_and_config(path: Path = STATE_FILE_PATH) -> tuple[dict[str, Any], dict[str, Any]]:
     if not path.exists():
         raise FileNotFoundError(f"설정 파일이 없습니다: {path}")
 
@@ -112,44 +160,37 @@ def load_state_and_config(path: Path = STATE_FILE_PATH) -> tuple[dict[str, Any],
     if not isinstance(raw, dict):
         raise ValueError(f"설정 파일 최상위 구조가 JSON 객체가 아닙니다: {path}")
 
-    state = {
-        "baseline": float(_require_key(raw, "baseline")),
-        "shares": float(_require_key(raw, "shares")),
-        "operating_cash": float(_require_key(raw, "operating_cash")),
-    }
+    if "baseline" in raw:
+        return [_parse_ticker_entry(raw)]
 
-    strat = _require_dict(raw, "strategy_config")
-    params = _resolve_param_source(raw, strat)
+    entries: list[TickerEntry] = []
+    seen_tickers: set[str] = set()
+    for key, sub_raw in raw.items():
+        if isinstance(sub_raw, dict) and "baseline" in sub_raw:
+            entry = _parse_ticker_entry(sub_raw, default_ticker=str(key))
+            if entry.ticker in seen_tickers:
+                raise ValueError(f"중복된 종목 설정이 발견되었습니다: {entry.ticker}")
+            seen_tickers.add(entry.ticker)
+            entries.append(entry)
 
-    atr_period = int(params.get("atr_period", DEFAULT_ATR_PERIOD))
-    if atr_period <= 0:
-        raise ValueError(f"atr_period 는 1 이상의 정수여야 합니다: {atr_period}")
+    if not entries:
+        raise ValueError(f"설정 파일에서 유효한 종목 항목을 찾지 못했습니다: {path}")
 
-    ticker_val = strat.get("ticker") or raw.get("ticker")
-    if not ticker_val:
-        raise KeyError("설정 파일에 필요한 값이 없습니다: ticker")
+    return entries
 
-    use_constant = bool(params.get("use_constant_baseline", True))
 
-    cfg: dict[str, Any] = {
-        "ticker": str(ticker_val).strip().upper(),
-        "lookback_period": str(params.get("lookback_period", "2y")),
-        "atr_period": atr_period,
-        "buy_atr_mult": float(_require_key(params, "buy_atr_mult")),
-        "sell_atr_mult": float(_require_key(params, "sell_atr_mult")),
-        "multiplier_m": float(_require_key(params, "multiplier_m")),
-        "use_constant_baseline": use_constant,
-        "baseline_target": float(params.get("baseline_target", 0.0)),
-        "b_raise_pct": float(params.get("b_raise_pct", DEFAULT_B_RAISE_PCT)),
-        "hybrid_keep_raised_b": bool(
-            params.get("hybrid_keep_raised_b", DEFAULT_HYBRID_KEEP_RAISED_B)
-        ),
-        "hybrid_min_health": float(params.get("hybrid_min_health", DEFAULT_HYBRID_MIN_HEALTH)),
-        "hybrid_max_raises": int(params.get("hybrid_max_raises", DEFAULT_HYBRID_MAX_RAISES)),
-        "fill_mode": parse_fill_mode(params.get("execution_mode", params.get("fill_mode", "loc"))),
-    }
-    cfg["baseline_mode"] = "constant" if cfg["use_constant_baseline"] else "card"
-    return state, cfg
+def load_all_states_and_configs(
+    path: Path = STATE_FILE_PATH,
+) -> list[tuple[dict[str, Any], dict[str, Any]]]:
+    """(state, cfg) 튜플 리스트 형태로 다중 종목 설정을 반환한다."""
+    return [(e.state, e.cfg) for e in load_portfolio_entries(path)]
+
+
+def load_state_and_config(path: Path = STATE_FILE_PATH) -> tuple[dict[str, Any], dict[str, Any]]:
+    """첫 번째 종목의 (state, cfg)를 반환한다."""
+    entries = load_portfolio_entries(path)
+    first = entries[0]
+    return first.state, first.cfg
 
 
 # ─────────────────────────────────────────────
@@ -180,8 +221,15 @@ def fetch_ohlc(ticker: str, period: str) -> pd.DataFrame:
     df = df[df["Close"].astype(float) > 0].copy()
     df = df.sort_index()
     df = df[~df.index.duplicated(keep="last")]
+
+    # 미국 정규장 마감(16:15 ET) 이전 미확정 당일 일봉 제외 안전장치
+    now_et = datetime.now(ZoneInfo("America/New_York"))
+    if not df.empty and df.index[-1].date() == now_et.date():
+        if now_et.hour < 16 or (now_et.hour == 16 and now_et.minute < 15):
+            df = df.iloc[:-1]
+
     if df.empty:
-        raise RuntimeError(f"{ticker} 유효한 일봉 데이터가 없습니다.")
+        raise RuntimeError(f"{ticker} 유효한 확정 일봉 데이터가 없습니다.")
     return df
 
 
@@ -221,7 +269,7 @@ def attach_wilder_atr(raw_df: pd.DataFrame, atr_period: int) -> pd.DataFrame:
 
 
 # ─────────────────────────────────────────────
-# 주문 규칙 (카드)
+# 주문 규칙 (다중 종목 공통)
 # ─────────────────────────────────────────────
 
 def effective_baseline(baseline: float, cfg: dict[str, Any]) -> float:
@@ -232,7 +280,7 @@ def effective_baseline(baseline: float, cfg: dict[str, Any]) -> float:
 
 
 def compute_health(cash: float, base: float) -> float:
-    """운영현금 건강도 H = min(100%, C ÷ Ops Target). Ops Target = B."""
+    """운영현금 건강도 H = min(100%, C ÷ B)."""
     return min(1.0, max(0.0, cash / base)) if base > 0 else 0.0
 
 
@@ -254,14 +302,16 @@ def compute_order_levels(
     ref_atr: float,
     cfg: dict[str, Any],
 ) -> dict[str, Any]:
-    """오늘의 지정가·수량 계획. 실전과 백테스트가 공통으로 사용한다."""
+    """단일 종목의 오늘 지정가·정수 수량 계획을 계산한다."""
     buy_mult = float(cfg["buy_atr_mult"])
     sell_mult = float(cfg["sell_atr_mult"])
     mult_m = float(cfg["multiplier_m"])
+    keep_min_one = bool(cfg.get("keep_min_one_share", True))
 
     safe_close = max(0.0, float(ref_close))
     safe_atr = max(0.0, float(ref_atr))
     safe_cash = max(0.0, float(cash))
+    int_shares = int(math.floor(shares))
 
     base = effective_baseline(baseline, cfg)
     atr_pct = (safe_atr / safe_close) if safe_close > 0 else 0.0
@@ -271,8 +321,10 @@ def compute_order_levels(
     buy_budget = round(tx_size * bm, 2)
 
     plan: dict[str, Any] = {
+        "ticker": cfg.get("ticker", ""),
         "state_baseline": round(float(baseline), 2),
         "effective_baseline": round(base, 2),
+        "atr_pct": atr_pct,
         "health": health,
         "buy_factor": bm,
         "tx_size": tx_size,
@@ -280,6 +332,9 @@ def compute_order_levels(
         "e_price": 0.0,
         "buy_limit": 0.0,
         "sell_limit": 0.0,
+        "buy_amount": 0.0,
+        "sell_amount": 0.0,
+        "total_budget": 0.0,
         "buy_qty": 0,
         "sell_qty": 0,
         "day_one_qty": 0,
@@ -287,15 +342,15 @@ def compute_order_levels(
         "notes": [],
     }
 
-    if shares <= 0:
+    if int_shares <= 0:
         day_one_qty = int(math.floor(base / safe_close)) if safe_close > 0 else 0
         plan["day_one_qty"] = day_one_qty
         plan["notes"].append(
-            f"보유수량 0 — E 계산 불가. 카드 Day one 규칙: 시장가로 약 {day_one_qty:,}주(B÷현재가) 먼저 매수"
+            f"보유수량 0 — E 계산 불가. 초기 진입 기준 약 {day_one_qty:,}주(B÷현재가) 검토"
         )
         return plan
 
-    e_price = base / shares
+    e_price = base / int_shares
     plan["e_price"] = round(e_price, 2)
 
     raw_buy_limit = e_price - buy_mult * safe_atr
@@ -307,14 +362,72 @@ def compute_order_levels(
         if buy_limit > 0:
             raw_qty = int(math.floor(buy_budget / buy_limit))
             affordable = int(math.floor(safe_cash / buy_limit))
-            plan["buy_qty"] = max(0, min(raw_qty, affordable))
+            buy_qty = max(0, min(raw_qty, affordable))
+            plan["buy_qty"] = buy_qty
+            plan["buy_amount"] = round(buy_qty * buy_limit, 2)
         if health <= 0:
             plan["notes"].append("건강도 0% — 매수 중단 (매도 대금으로 현금을 다시 채울 때까지)")
 
     sell_limit = round(e_price + sell_mult * safe_atr, 2)
     plan["sell_limit"] = sell_limit
     if sell_limit > 0:
-        plan["sell_qty"] = min(int(math.floor(shares)), int(math.floor(tx_size / sell_limit)))
-    plan["income_if_sold"] = round(income_for_sale(plan["sell_qty"] * sell_limit, health), 2)
+        max_sellable = max(0, int_shares - 1) if keep_min_one else int_shares
+        sell_qty = min(max_sellable, int(math.floor(tx_size / sell_limit)))
+        plan["sell_qty"] = sell_qty
+        plan["sell_amount"] = round(sell_qty * sell_limit, 2)
+        if keep_min_one and int_shares == 1:
+            plan["notes"].append("최소 1주 유지 규칙(E 정의 보존) — 매도 주문 보류")
+
+    plan["income_if_sold"] = round(income_for_sale(plan["sell_amount"], health), 2)
+    plan["total_budget"] = round(plan["buy_amount"] + plan["sell_amount"], 2)
+
+    if health < HEALTH_INCOME_MIN:
+        plan["notes"].append("건강도 50% 미만 — 매도 대금 현금 복구 우선 (수입 인출 $0.00)")
 
     return plan
+
+
+def compute_portfolio_plans(
+    entries: list[TickerEntry],
+    market_map: dict[str, dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """다중 종목 목록과 종목별 시세({ticker: {"date": ..., "close": ..., "atr": ...}})를 받아
+    종목별 주문 계획 리스트를 반환한다.
+    """
+    results: list[dict[str, Any]] = []
+    for entry in entries:
+        mdata = market_map[entry.ticker]
+        plan = compute_order_levels(
+            baseline=entry.state["baseline"],
+            shares=entry.state["shares"],
+            cash=entry.state["operating_cash"],
+            ref_close=float(mdata["close"]),
+            ref_atr=float(mdata["atr"]),
+            cfg=entry.cfg,
+        )
+        results.append(
+            {
+                "ticker": entry.ticker,
+                "state": entry.state,
+                "cfg": entry.cfg,
+                "date": mdata.get("date", ""),
+                "close": float(mdata["close"]),
+                "atr": float(mdata["atr"]),
+                "plan": plan,
+            }
+        )
+    return results
+
+
+def summarize_portfolio_plans(items: list[dict[str, Any]]) -> dict[str, float]:
+    """다중 종목 주문 계획의 총 매수/매도/수입/통합예산을 집계한다."""
+    total_buy = round(sum(item["plan"]["buy_amount"] for item in items), 2)
+    total_sell = round(sum(item["plan"]["sell_amount"] for item in items), 2)
+    total_income = round(sum(item["plan"]["income_if_sold"] for item in items), 2)
+    combined_budget = round(sum(item["plan"]["total_budget"] for item in items), 2)
+    return {
+        "total_buy_amount": total_buy,
+        "total_sell_amount": total_sell,
+        "total_expected_income": total_income,
+        "combined_budget": combined_budget,
+    }

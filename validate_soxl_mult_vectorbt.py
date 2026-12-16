@@ -1,86 +1,73 @@
-import math
+from __future__ import annotations
+
+from typing import Any
+
 import pandas as pd
 import vectorbt as vbt
-import yfinance as yf
 
-TICKER = "SOXL"
+from soxl_core_rules import (
+    DEFAULT_ATR_PERIOD,
+    attach_wilder_atr,
+    compute_order_levels,
+    fetch_ohlc,
+    load_dotenv,
+)
+
 PERIOD = "2y"
-ATR_PERIOD = 14
+ATR_PERIOD = DEFAULT_ATR_PERIOD
 MULTIPLIER_M = 0.50
-
-# 비교해 볼 매수/매도 승수 조합 (buy_mult, sell_mult)
-CANDIDATE_PAIRS: list[tuple[float, float]] = [
-    (1.5, 0.50),
-    (2.0, 0.50),  # 현재 스크립트 비교 기준 조합
-    (2.0, 0.75),
-    (2.0, 1.00),
-    (2.5, 0.50),
-    (2.5, 1.00),
-    (3.0, 1.50),  # 카드 기본 승수 조합
-]
+KEEP_MIN_ONE_SHARE = True
 
 INIT_B = 10000.0
-INIT_N = 200.0
+INIT_N = 200
 INIT_C = 10000.0
 
+# 종목별 비교 후보 조합 (buy_mult, sell_mult)
+TICKER_CANDIDATES: dict[str, list[tuple[float, float]]] = {
+    "SOXL": [
+        (1.50, 0.50),
+        (2.00, 0.50),
+        (2.00, 0.75),
+        (2.50, 0.50),
+        (2.50, 1.00),
+        (3.00, 1.50),
+    ],
+    "TQQQ": [
+        (0.75, 1.00),
+        (0.75, 1.50),
+        (1.00, 1.00),
+        (1.00, 1.50),
+        (1.25, 1.50),
+        (1.50, 1.50),
+    ],
+}
 
-def fetch_soxl_daily(ticker: str = TICKER, period: str = PERIOD) -> pd.DataFrame:
-    df = yf.download(
-        ticker,
-        period=period,
-        interval="1d",
-        auto_adjust=True,
-        progress=False,
-        threads=False,
-    )
-    if df is None or df.empty:
-        raise RuntimeError(f"{ticker} 일봉 데이터를 불러오지 못했습니다.")
-    if hasattr(df.columns, "nlevels") and df.columns.nlevels > 1:
-        df.columns = df.columns.get_level_values(0)
 
-    df = df[["Open", "High", "Low", "Close"]].dropna().copy()
-    df = df.sort_index()
-    df = df[~df.index.duplicated(keep="last")]
-
-    highs = df["High"].astype(float).tolist()
-    lows = df["Low"].astype(float).tolist()
-    closes = df["Close"].astype(float).tolist()
-
-    # 14일 Wilder ATR 계산
-    trs = [float("nan")]
-    for i in range(1, len(closes)):
-        tr = max(
-            highs[i] - lows[i],
-            abs(highs[i] - closes[i - 1]),
-            abs(lows[i] - closes[i - 1]),
-        )
-        trs.append(tr)
-
-    atr_series = [float("nan")] * len(closes)
-    if len(closes) > ATR_PERIOD:
-        first_atr = sum(trs[1 : ATR_PERIOD + 1]) / float(ATR_PERIOD)
-        atr_series[ATR_PERIOD] = first_atr
-        curr_atr = first_atr
-        for i in range(ATR_PERIOD + 1, len(closes)):
-            curr_atr = (curr_atr * (ATR_PERIOD - 1) + trs[i]) / float(ATR_PERIOD)
-            atr_series[i] = curr_atr
-
-    df["ATR14"] = atr_series
-    return df[df["ATR14"].notna()].copy()
+def build_sim_cfg(ticker: str, buy_mult: float, sell_mult: float) -> dict[str, Any]:
+    return {
+        "ticker": ticker,
+        "lookback_period": PERIOD,
+        "atr_period": ATR_PERIOD,
+        "buy_atr_mult": float(buy_mult),
+        "sell_atr_mult": float(sell_mult),
+        "multiplier_m": float(MULTIPLIER_M),
+        "use_constant_baseline": False,
+        "baseline_target": 0.0,
+        "keep_min_one_share": KEEP_MIN_ONE_SHARE,
+        "fill_mode": "loc",
+    }
 
 
 def simulate_pair_orders(
+    ticker: str,
     df: pd.DataFrame,
     buy_mult: float,
     sell_mult: float,
-) -> tuple[pd.Series, pd.Series, dict[str, float]]:
-    """
-    전일 종가 및 전일 ATR14 기준으로 당일 지정가(Buy / Sell)와 목표 주문수량을 산출하고,
-    초기 현금(INIT_C)과 초기 수량(INIT_N) 기준으로 정산 가능한 수량만 반영합니다.
-    """
-    b = INIT_B
-    n = INIT_N
-    c = INIT_C
+) -> tuple[pd.Series, pd.Series, dict[str, Any]]:
+    b = float(INIT_B)
+    n = int(INIT_N)
+    c = float(INIT_C)
+    cfg = build_sim_cfg(ticker, buy_mult, sell_mult)
 
     first_close = float(df["Close"].iloc[0])
     init_total_capital = round(c + (n * first_close), 2)
@@ -88,89 +75,112 @@ def simulate_pair_orders(
     order_sizes = pd.Series(0.0, index=df.index, dtype=float)
     order_prices = pd.Series(float("nan"), index=df.index, dtype=float)
 
-    # vectorbt에 초기 보유 수량(INIT_N)을 첫 봉 종가로 진입 반영
     if n > 0:
         order_sizes.iloc[0] = float(n)
         order_prices.iloc[0] = first_close
 
     buy_fills = 0
     sell_fills = 0
+    sub_35_days = 0
+    zero_health_days = 0
 
     for i in range(1, len(df)):
         idx = df.index[i]
         prev_close = float(df["Close"].iloc[i - 1])
-        prev_atr = float(df["ATR14"].iloc[i - 1])
+        prev_atr = float(df["ATR"].iloc[i - 1])
         day_low = float(df["Low"].iloc[i])
         day_high = float(df["High"].iloc[i])
 
         if prev_close <= 0 or prev_atr <= 0:
             continue
 
-        e_price = (b / n) if n > 0 else prev_close
-        buy_limit = max(0.01, e_price - (buy_mult * prev_atr))
-        sell_limit = e_price + (sell_mult * prev_atr)
+        plan = compute_order_levels(
+            baseline=b,
+            shares=n,
+            cash=c,
+            ref_close=prev_close,
+            ref_atr=prev_atr,
+            cfg=cfg,
+        )
 
-        atr_pct = prev_atr / prev_close
-        target_t = b * atr_pct * MULTIPLIER_M
+        health_val = float(plan["health"])
+        if health_val < 0.35:
+            sub_35_days += 1
+        if health_val <= 0.0:
+            zero_health_days += 1
 
-        health_h = min(1.0, max(0.0, c / b)) if b > 0 else 0.0
-        buy_bm = min(1.0, health_h + 0.35)
-        buy_budget = target_t * buy_bm
+        buy_qty = int(plan["buy_qty"])
+        buy_limit = float(plan["buy_limit"])
+        sell_qty = int(plan["sell_qty"])
+        sell_limit = float(plan["sell_limit"])
 
-        raw_buy_qty = int(math.floor(buy_budget / buy_limit)) if buy_limit > 0 else 0
-        max_affordable_qty = int(math.floor(c / buy_limit)) if buy_limit > 0 else 0
-        buy_qty = max(0, min(raw_buy_qty, max_affordable_qty))
-
-        avail_sell_qty = int(math.floor(n))
-        raw_sell_qty = int(math.floor(target_t / sell_limit)) if sell_limit > 0 else 0
-        sell_qty = max(0, min(avail_sell_qty, raw_sell_qty))
-
-        # 당일 저가가 매수 지정가 이하로 내려가면 매수 체결로 간주
-        if buy_qty > 0 and day_low <= buy_limit:
+        # 당일 저가가 매수 지정가 이하이면 정수 매수 체결
+        if buy_qty > 0 and buy_limit > 0 and day_low <= buy_limit:
             buy_cost = round(buy_qty * buy_limit, 2)
             if c >= buy_cost:
-                b = round(b + (buy_cost * 0.10), 2)
                 c = round(c - buy_cost, 2)
-                n = round(n + buy_qty, 4)
+                n = int(n + buy_qty)
                 order_sizes.loc[idx] = float(buy_qty)
                 order_prices.loc[idx] = buy_limit
                 buy_fills += 1
 
-        # 당일 고가가 매도 지정가 이상으로 올라가면 매도 체결로 간주 (보유 수량 한도 내)
-        elif sell_qty > 0 and day_high >= sell_limit:
-            health_before = min(1.0, max(0.0, c / b)) if b > 0 else 0.0
+        # 당일 고가가 매도 지정가 이상이면 정수 매도 체결
+        elif sell_qty > 0 and sell_limit > 0 and day_high >= sell_limit:
             proceeds = round(sell_qty * sell_limit, 2)
-            income = proceeds * 0.50 * health_before if health_before >= 0.50 else 0.0
-            retained = max(0.0, proceeds - income)
+            income = round(float(plan["income_if_sold"]), 2)
+            retained = max(0.0, round(proceeds - income, 2))
             c = round(c + retained, 2)
-            n = round(n - sell_qty, 4)
+            n = int(n - sell_qty)
             order_sizes.loc[idx] = float(-sell_qty)
             order_prices.loc[idx] = sell_limit
             sell_fills += 1
 
     final_h_pct = round(min(1.0, max(0.0, c / b)) * 100.0, 1) if b > 0 else 0.0
-    return order_sizes, order_prices, {
-        "init_capital": init_total_capital,
-        "buy_fills": buy_fills,
-        "sell_fills": sell_fills,
-        "final_b": round(b, 2),
-        "final_c": round(c, 2),
-        "final_n": round(n, 4),
-        "final_h_pct": final_h_pct,
-    }
+    return (
+        order_sizes,
+        order_prices,
+        {
+            "init_capital": init_total_capital,
+            "buy_fills": buy_fills,
+            "sell_fills": sell_fills,
+            "sub_35_days": sub_35_days,
+            "zero_health_days": zero_health_days,
+            "final_b": round(b, 2),
+            "final_c": round(c, 2),
+            "final_n": n,
+            "final_h_pct": final_h_pct,
+        },
+    )
 
 
-def main() -> None:
-    df = fetch_soxl_daily()
+def _compute_composite_score(row: pd.Series) -> float:
+    """샤프비율, 총수익률, 낙폭 방어, 최종 현금건강도를 결합한 선정 점수."""
+    sharpe_term = float(row["샤프비율"]) * 40.0
+    return_term = float(row["총수익률(%)"]) * 0.40
+    # 최대낙폭은 음수(예: -40.47)이므로 절댓값이 작을수록 가점
+    dd_term = (100.0 - abs(float(row["최대낙폭(%)"]))) * 0.25
+    health_term = float(row["최종건강도(%)"]) * 0.20
+    low_health_penalty = float(row["H<35%일수"]) * 0.15
+    return round(sharpe_term + return_term + dd_term + health_term - low_health_penalty, 2)
+
+
+def select_top_pick(tbl: pd.DataFrame) -> tuple[int, pd.Series]:
+    """종목 비교표에서 복합 점수 기준 1위 행 인덱스와 시리즈를 반환한다."""
+    scored = tbl.copy()
+    scored["_score"] = scored.apply(_compute_composite_score, axis=1)
+    best_idx = int(scored["_score"].idxmax())
+    return best_idx, tbl.loc[best_idx]
+
+
+def run_ticker_sweep(ticker: str, pairs: list[tuple[float, float]]) -> tuple[pd.DataFrame, pd.Series]:
+    raw_df = fetch_ohlc(ticker, PERIOD)
+    df = attach_wilder_atr(raw_df, ATR_PERIOD)
     close = df["Close"]
 
-    rows: list[dict] = []
-    portfolios: dict[str, vbt.Portfolio] = {}
-
-    for buy_m, sell_m in CANDIDATE_PAIRS:
-        label = f"Buy={buy_m:.1f} / Sell={sell_m:.2f}"
-        sizes, prices, meta = simulate_pair_orders(df, buy_m, sell_m)
-
+    rows: list[dict[str, Any]] = []
+    for buy_m, sell_m in pairs:
+        label = f"Buy={buy_m:.2f} / Sell={sell_m:.2f}"
+        sizes, prices, meta = simulate_pair_orders(ticker, df, buy_m, sell_m)
         exec_price = prices.fillna(close)
 
         pf = vbt.Portfolio.from_orders(
@@ -181,30 +191,55 @@ def main() -> None:
             fees=0.0,
             freq="1D",
         )
-        portfolios[label] = pf
 
         rows.append(
             {
+                "탑픽": "",
+                "종목": ticker,
                 "조합": label,
                 "총수익률(%)": round(float(pf.total_return()) * 100.0, 2),
                 "최대낙폭(%)": round(float(pf.max_drawdown()) * 100.0, 2),
                 "샤프비율": round(float(pf.sharpe_ratio()), 2),
                 "매수체결": meta["buy_fills"],
                 "매도체결": meta["sell_fills"],
-                "최종현금건강도(%)": meta["final_h_pct"],
-                "최종B($)": meta["final_b"],
-                "최종C($)": meta["final_c"],
+                "H<35%일수": meta["sub_35_days"],
+                "최종건강도(%)": meta["final_h_pct"],
+                "최종현금($)": meta["final_c"],
             }
         )
 
-    summary_df = pd.DataFrame(rows)
-    print(summary_df.to_string(index=False))
+    tbl = pd.DataFrame(rows)
+    best_idx, best_row = select_top_pick(tbl)
+    tbl.loc[best_idx, "탑픽"] = "★ TOP"
+    return tbl, best_row
 
-    base_label = "Buy=2.0 / Sell=0.50"
-    base_pf = portfolios[base_label]
-    print(f"\n--- 기준 조합({base_label}) 상세 통계 ---")
-    print(base_pf.stats())
-    base_pf.plot().show()
+
+def main() -> None:
+    load_dotenv()
+    all_tables: list[pd.DataFrame] = []
+    top_picks: list[pd.Series] = []
+
+    for ticker, pairs in TICKER_CANDIDATES.items():
+        tbl, best_row = run_ticker_sweep(ticker, pairs)
+        all_tables.append(tbl)
+        top_picks.append(best_row)
+        print(f"\n=== [{ticker}] 승수 조합 비교 ===")
+        print(tbl.to_string(index=False))
+
+    print("\n" + "=" * 60)
+    print("🏆 종목별 백테스트 탑픽 요약")
+    print("=" * 60)
+    for pick in top_picks:
+        print(
+            f"- [{pick['종목']}] {pick['조합']} | "
+            f"수익률: {pick['총수익률(%)']}% | MDD: {pick['최대낙폭(%)']}% | "
+            f"샤프: {pick['샤프비율']} | 최종건강도: {pick['최종건강도(%)']}% "
+            f"(${pick['최종현금($)']:,.2f}) | H<35%: {pick['H<35%일수']}일"
+        )
+
+    combined = pd.concat(all_tables, ignore_index=True)
+    combined.to_csv("atr_mult_sweep_comparison.csv", index=False, encoding="utf-8-sig")
+    print("\n비교 결과가 'atr_mult_sweep_comparison.csv'로 저장되었습니다.")
 
 
 if __name__ == "__main__":
