@@ -31,47 +31,27 @@ Not lazy about: input validation at trust boundaries, error handling that preven
 ## 프로젝트 컨벤션 (strategy_engine)
 
 ### 현재 아키텍처
-- **2σ LOC 도구**: `soxl_2sigma_alert.py` (알림) + `soxl_tqqq_2sigma_count.py` (빈도 집계) —
-  설정 단일 소스 `soxl_tqqq_config.json` (`tickers` · `lookback_days`(다운로드 창) · `rolling_window`(σ 창) ·
-  `sigma_multiplier` · `count_years`(집계 창)). 지표 정의는 **`soxl_tqqq_2sigma_count._hits()` 하나만** 쓴다:
-  σ = 최근 `rolling_window`(20)거래일 일간 수익률 표준편차, LOC 목표가 = 당일 종가 × (1 − 배수 × σ),
-  발동(체결) = 당일 종가 ≤ 전일 종가 × (1 − 배수 × 전일까지의 σ) — LOC 지정가는 마감가 ≤ 지정가일 때
-  종가 체결이라 판정 규칙이 같다. ⚠️ **표기 두 프레임을 섞지 말 것** — 위 정의는 알림 직전에 마감된
-  세션을 `당일` 이라 부르는 **지표 프레임**이고, 알림 메시지는 그 세션을 `기준 세션`, 그 종가를
-  `전일 종가`(= 다음 세션에 걸 LOC 주문의 기준가)로 부르는 **주문 프레임**을 쓴다 (2026-10-16 정정 —
-  같은 값을 '당일 종가'로 부르면 주문하는 시점 기준으로 하루 어긋나 보인다).
-  ⚠️ `lookback_days` 는 **다운로드 기간일 뿐**이라 늘려도 판정이 달라지지 않는다 (σ 는 최근 20거래일만 사용 —
-  2026-10-11 실측 확인). 🕒 **다운로드 창의 끝은 `soxl_tqqq_2sigma_count.download_end()` 하나만** 쓴다
-  = ET 정규장 마감(16:00) 기준 **마지막으로 마감된 세션 + 1일** (yfinance `end` 는 배타적). `datetime.now()`
-  를 그대로 쓰면 ① GHA 러너(UTC)는 22:30 UTC(=18:30 ET) 실행 시 그날 마감된 세션이 잘려 **한 세션 낡은
-  값**을 찍고(같은 날 KST 로컬 실행과 하루 어긋남 — 2026-10-16 실측), ② KST 로컬은 장중에 **진행 중인 봉**을
-  마감가로 집는다. 두 경로가 같은 세션을 쓰는지는 모듈의 `datetime` 을 고정 시계로 바꿔 끼워 검증할 수 있다.
-  🧱 **미완성 마지막 봉 = 판정 불가 (2026-10-17)**: 야후가 마지막 마감 세션의 일봉을 Open/High/Low/Volume
-  은 주고 **Close 만 NaN** 으로 돌려주는 경우가 있다(같은 날 SOXL·TQQQ·SPY·NVDA 동시 — 데이터 글리치).
-  이때 `dropna()` 로 그 봉을 지우면 알림이 **직전 세션 값을 어제와 똑같이 재발송**하고 LOC 목표가도 하루
-  낡는다(실측 10-15 값이 '기준 세션'으로 두 번 발송). 알림은 마지막 봉의 종가·σ 가 확정되지 않으면 그
-  세션을 직전 세션으로 대체하지 않고 `2σ 알림 생략 — 판정 불가`(사유·마지막 확정 세션 포함)를 보낸다 —
-  휴장일은 봉 자체가 없어 걸리지 않고, **봉이 아예 없는 경우는 휴장일과 구분할 수 없다**(남은 한계).
-  ⚠️ 상류 결측을 조용히 통과시키지 말 것 — `bear_market_signals` 의 `data_ok` 와 같은 취지다.
-  🔁 **결측 재시도**: 같은 런 안에서 `--retry-wait`(초) 간격으로 `--retry-attempts` 회 재시도한다(CI =
-  1시간 × 2회, 최장 2시간 — 잡 제한 6시간 안). 기본값은 0/0 = 재시도 없음이라 수동 실행은 매달리지 않고,
-  정책은 **워크플로우 한 줄**에 있다. 재시도는 같은 프로세스에서 다시 받아오는데 yfinance 가격 히스토리
-  (`YfData.get_raw_json`)는 응답 캐시를 쓰지 않아 **새 HTTP 요청이 나간다**(2026-10-17 확인 — 재시도
-  무효화 원인). 이미 알림을 보낸 종목은 재시도 큐에서 빠져 같은 세션이 두 번 알림되지 않고, 끝까지
-  실패한 종목만 마지막에 판정 불가 안내를 한 번 받는다.
-  📮 **전송 실패도 같은 루프에 묶는다**: 재판정 없이 **만들어 둔 메시지를 재전송**하고(같은 세션 중복 알림
-  방지) 재전송분에 `🔁` 표시를 붙인다(타임아웃 뒤 실제로는 도착했을 수 있다). 판정과 전송을 분리해 두는
-  이유가 이것이다 — `evaluate()` 는 메시지만 만들고 전송은 `check_signals()` 가 한다. 재시도를 다 쓰고도
-  전달되지 않으면 종료코드 1(워크플로우 실패 = GitHub 메일이 수신 경로 2차 신호) — **전송 실패를 조용한
-  성공으로 넘기지 말 것**.
-  📡 **매월 1일 웹훅 PING**(09:00 KST, `--ping`): 알림을 수신 전용으로 쓰면 웹훅 무효화가 '알림 없음'
-  으로만 보이므로 점검 메시지 1건을 보낸다(시세 조회 없음). 전송 실패는 종료코드 1 → 워크플로우 실패
-  → GitHub 알림 메일이 2차 신호다 — **웹훅 실패를 조용한 성공으로 넘기지 말 것**.
-  발동 빈도·장기 중앙값은
-  `frequency_stats()` 공용 함수로 알림 메시지에 매 실행 시 자동 갱신된다 (분모 = 연간 예산 ÷ 중앙값,
-  2026-10-11 실측 SOXL 10 · TQQQ 11 — 하루 0.3% 확률로 ±1 변동이라 사실상 고정).
-  주문 채널 = **LS증권 LOC(장마감 지정가)** — 일반 지정가로 걸면 장중 터치 체결로 판정과 어긋난다.
-  봇은 주문을 넣지 않는다 (알림·가격만 제공).
+- **ATR14 LOC 알림기**: `atr_loc_notifier.py` (Discord 알림) + `atr_core_rules.py` (공용 규칙·ATR·주문 계산) —
+  상태 파일 `portfolio_state.json` (종목별 `baseline` · `shares` · `operating_cash` · `buy_atr_mult` ·
+  `sell_atr_mult` · `multiplier_m` · `execution_mode` · `atr_period` · `use_constant_baseline` ·
+  `keep_min_one_share`). 주문 계산 단일 소스는 `compute_order_levels()`:
+  E = B ÷ N, `tx_size = B × (ATR ÷ close) × M`, H = min(1, C ÷ B), BM = min(1, H ÷ 35%),
+  매수 지정가 = E − buy_atr_mult × ATR, 매도 지정가 = E + sell_atr_mult × ATR,
+  수입 = 매도대금 × 50% × H (H < 50% 면 0). Wilder ATR14는 `attach_wilder_atr()`.
+  📅 **거래일 판정은 NYSE 달력(`pandas_market_calendars`)**: `expected_latest_trading_date()`가
+  주말·미국 휴장일을 건너뛰고 마지막 거래일을 고릅니다(ET 16:00 이전이면 직전 거래일).
+  🧱 **미확정 일봉 처리**: 마지막 일봉 `Close`가 `NaN`이면 그 봉을 버리지 않고 직전 확정 봉으로
+  ATR을 계산하되, `fast_info`의 `lastPrice`/`regularMarketPrice`를 **보조 시세**로 써서 기대 거래일의
+  종가로 표시합니다. 메시지에는 "일봉 최신일(확정일) 미확정 — 기대일 보조 시세 반영됨
+  (ATR14는 확정일 기준)" 경고가 붙습니다. 보조 시세가 없으면 "보조 시세 없음" 경고를 냅니다.
+  ⚠️ 직전 확정 봉의 Close를 보조 시세로 덮어쓰지 말 것(과거 봉 훼손 + 날짜 착각).
+  다운로드 함수는 `download_daily_raw()` 하나만 씁니다.
+  LOC 체결 규칙: 마감가 ≤ 매수 지정가 / 마감가 ≥ 매도 지정가일 때 **종가로 체결** — 백테스트
+  (`atr_core_backtest.py` · `health_threshold_backtest.py`)도 장중 터치가 아니라 종가 기준입니다.
+  주문 채널 = LS증권 LOC(장마감 지정가). 봇은 주문을 넣지 않습니다(알림·가격만 제공).
+  알림 워크플로우 = `atr_loc_notifier.yml` (평일 22:00 UTC, 수동 `--dry-run` 지원).
+  백테스트 = `atr_core_backtest.py` (승수 조합 스윕, `atr_mult_sweep_comparison.csv` 생성),
+  `health_threshold_backtest.py` (현금건강도 임계치 6년 검증).
 - **약세 조기경보**: `bear_market_signals.py` (리포트 `signal_report.json` · CAPE 캐시 `cape_cache.json` ·
   WF `bear_market_signals.yml`(리포트와 함께 `cape_cache.json` 도 커밋 — 러너가 일회성이라 커밋해야
   폴백 캐시가 낡지 않는다), 평일 23:00 UTC) — 7개 지표를 **선행 그룹(고점 경고, 0~6점)** 과
@@ -118,7 +98,7 @@ Not lazy about: input validation at trust boundaries, error handling that preven
   경제활동/Sahm·Breadth·모멘텀의 `data_ok=False` 를 확인했다.
   새 신호를 추가하면 **같은 가드를 먼저 달고** 결측 주입으로 `data_ok=False` 를 확인할 것
   (상류 dropna 에만 의존 금지 — 그 보호가 빠지면 같은 버그가 그대로 재발한다).
-- **신호 시스템**: 알림의 `🎯 다음 세션 LOC 목표가` 는 신호이며 실제 체결은 사용자 수동 매매 — 봇은 주문을 자동 실행하지 않는다.
+- **신호 시스템**: 알림의 `매수 LOC` / `매도 LOC` 가격은 신호이며 실제 체결은 사용자 수동 매매 — 봇은 주문을 자동 실행하지 않는다.
 
 ### 제거된 기능 — 재도입 금지
 - **전고점 50% 청산 (peak sell)**: 2026-08-03 제거. 백테스트 전용으로만 존재했고 실전 엔진에서는 실행되지 않았다.
@@ -247,8 +227,7 @@ Not lazy about: input validation at trust boundaries, error handling that preven
   설정 `portfolio_config.json`(포지션/σ/LOC 분할 상태) · 규칙 문서 `STRATEGY_RULES.md` ·
   회귀 테스트 `test_price_basis.py` · 워크플로우 `.github/workflows/loc_dca_strategy.yml`(평일
   23:30 UTC) · 런타임 로그 `sigma_history.csv` 를 삭제하고 문서(README/AGENTS/.gitignore) 잔재도 정리함.
-  대체 = **2σ LOC 도구**(`soxl_2sigma_alert.py` + `soxl_tqqq_2sigma_count.py`) — 종목은 TQQQ 단일에서
-  SOXL·TQQQ 2종목으로 넓어졌고, 승수는 σ×1.43(252일 EWMA)에서 **20일 롤링 σ×2.0** 으로 바뀌었다.
+  당시 대체 도구였던 2σ LOC 도구는 2026-12-12 함께 삭제됨(아래 항목).
   ⚠️ **워크플로우를 함께 지워야 한다** — 스크립트만 지우면 평일 23:30 UTC 런이 매번 실패한다
   (market_stage 와 동일 케이스). cron-job.org 원격 잡은 없었다(순수 GHA schedule).
   💡 삭제 시점까지의 결론(재검토 참고 — 재도입 근거 아님): 5분할 채택 근거(`loc_sweep_backtest.py`
@@ -261,6 +240,10 @@ Not lazy about: input validation at trust boundaries, error handling that preven
   (파일 7개를 함께 되돌려야 워크플로우가 죽지 않는다).
   다시 추가하거나 문서에 언급하지 말 것.
 
+- **2σ LOC 도구 (`soxl_tqqq_2sigma_alert.py` 계열)**: 2026-12-12 제거. `soxl_tqqq_2sigma_alert.py` ·
+  `soxl_tqqq_2sigma_count.py` · `soxl_tqqq_config.json` · `.github/workflows/soxl_tqqq_2sigma_alert.yml` ·
+  보조 백테스트 파일들을 삭제함. 다시 추가하거나 문서에 언급하지 말 것.
+
 ### 문서 규율
 - 기능/로직 제거 시 모든 문서(README · AGENTS · 요약 문서)에서 함께 정리한다 — 삭제된 파일을 가리키는
   링크·설정 예시·실행 명령을 남기지 않는다.
@@ -269,7 +252,7 @@ Not lazy about: input validation at trust boundaries, error handling that preven
 
 ### 검증 & 커밋
 - 변경 후 `python3 -m py_compile <file>.py` 로 문법 확인, 가능하면 실제 실행으로 동작 확인
-  (예: `python3 soxl_2sigma_alert.py`, `python3 soxl_tqqq_2sigma_count.py 5`).
+  (예: `python3 atr_loc_notifier.py --dry-run`, `python3 bear_market_signals.py`).
   버그 검토는 코드 리뷰로 수행.
 - **테스트 전략 (2026-08-14 검토 결론)**: pytest/Zod 등 테스트·스키마 라이브러리를
   설치하지 않는다 (YAGNI). 이유: ① 계산은 Python 단일이므로 `py_compile` + 실제 실행 검증으로 충분하고,
