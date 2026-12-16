@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import argparse
 from datetime import date, datetime, time, timedelta
+import json
 import os
 from pathlib import Path
 import sys
 import time as pytime
 from typing import Any
+from urllib import request
 from zoneinfo import ZoneInfo
 
 import pandas as pd
@@ -18,9 +20,7 @@ from atr_core_rules import (
     STATE_FILE_PATH,
     attach_wilder_atr,
     compute_portfolio_plans,
-    format_discord_messages,
     load_portfolio_entries,
-    send_discord_message,
 )
 
 ET_TZ = ZoneInfo("America/New_York")
@@ -165,42 +165,99 @@ def fetch_market_map(
     return market_map
 
 
-def inject_date_metadata_into_messages(
-    messages: list[str],
+def _format_single_plan(plan: dict[str, Any], generated_str: str) -> str:
+    """단일 종목 주문 계획 딕셔너리를 알림 텍스트로 포맷한다."""
+    ticker = str(plan.get("ticker", "")).upper()
+    buy_mult = float(plan.get("buy_atr_mult", plan.get("buy_mult", 0.0)))
+    sell_mult = float(plan.get("sell_atr_mult", plan.get("sell_mult", 0.0)))
+    m_val = float(plan.get("m_factor", plan.get("m", 0.5)))
+
+    close_date = str(plan.get("as_of_date") or plan.get("prev_close_date") or "")
+    close_px = float(plan.get("prev_close", plan.get("close", 0.0)))
+    atr_val = float(plan.get("atr", 0.0))
+    atr_pct = float(plan.get("atr_pct", 0.0)) * 100.0
+
+    shares = int(plan.get("shares", 0))
+    cash = float(plan.get("operating_cash", plan.get("cash", 0.0)))
+    baseline = float(plan.get("baseline", 0.0))
+    eq_price = float(plan.get("equilibrium_price", plan.get("eq_price", 0.0)))
+
+    health_pct = float(plan.get("health_pct", 0.0))
+    bm_pct = float(plan.get("buy_factor_pct", plan.get("bm_pct", 0.0)))
+    tx_size = float(plan.get("tx_size", plan.get("target_tx", 0.0)))
+
+    buy_limit = float(plan.get("buy_limit", 0.0))
+    buy_qty = int(plan.get("buy_qty", 0))
+    buy_amt = float(plan.get("buy_amount", buy_qty * buy_limit))
+
+    sell_limit = float(plan.get("sell_limit", 0.0))
+    sell_qty = int(plan.get("sell_qty", 0))
+    sell_amt = float(plan.get("sell_amount", sell_qty * sell_limit))
+    est_income = float(plan.get("expected_income", 0.0))
+    total_budget = float(plan.get("total_budget", buy_amt + sell_amt))
+
+    lines = [
+        f"[{ticker} ATR14 LOC 주문 계획] ({generated_str})",
+        f"- 적용 승수: Buy {buy_mult:.2f}x / Sell {sell_mult:.2f}x (M={m_val:.2f})",
+        f"- 전일 종가({close_date}): ${close_px:,.2f} | ATR14: ${atr_val:,.2f} ({atr_pct:.2f}%)",
+        f"- 보유수량(N): {shares:,}주 | 운영현금(C): ${cash:,.2f}",
+        f"- 기준선(B): ${baseline:,.2f} | 균형가(E): ${eq_price:,.2f}",
+        f"- 현금건강도(H): {health_pct:.1f}% | 매수비율(BM): {bm_pct:.1f}% | 목표거래(T): ${tx_size:,.2f}",
+        f"- 매수 LOC: ${buy_limit:,.2f}({buy_qty:,}주/${buy_amt:,.2f})",
+        f"- 매도 LOC: ${sell_limit:,.2f}({sell_qty:,}주/${sell_amt:,.2f}) | 예상수입: ${est_income:,.2f}",
+        f"- 총예산: ${total_budget:,.2f}",
+    ]
+
+    if bool(plan.get("is_stale", False)):
+        lines.insert(1, f"  * 주의: 일봉 최신일({close_date}) 지연으로 보조 시세 반영됨")
+
+    if health_pct < 50.0:
+        lines.append("  * 참고: 건강도 50% 미만 — 매도 대금 현금 복구 우선 (수입 인출 $0.00)")
+
+    return "\n".join(lines)
+
+
+def format_discord_messages(
     plans: list[dict[str, Any]],
+    combined_budget: float,
     market_map: dict[str, dict[str, Any]],
+    generated_at_kst: datetime,
 ) -> list[str]:
-    """출력 메시지의 전일 종가 날짜를 실제 조회된 as_of_date로 동기화하고 지연 경고를 붙인다."""
-    plan_by_ticker = {str(p.get("ticker", "")).upper(): p for p in plans}
-    updated_messages: list[str] = []
+    """종목별 주문 계획과 통합예산 메시지를 생성한다."""
+    generated_str = generated_at_kst.strftime("%Y-%m-%d %H:%M KST")
+    enriched_plans: list[dict[str, Any]] = []
 
-    for msg in messages:
-        new_msg = msg
-        for ticker, m_info in market_map.items():
-            as_of_date = m_info.get("as_of_date", "")
-            is_stale = bool(m_info.get("is_stale", False))
-            plan = plan_by_ticker.get(ticker, {})
-            orig_date = str(plan.get("prev_close_date", ""))
+    for plan in plans:
+        item = dict(plan)
+        ticker = str(item.get("ticker", "")).upper()
+        m_info = market_map.get(ticker, {})
+        if m_info.get("as_of_date"):
+            item["as_of_date"] = m_info["as_of_date"]
+        item["is_stale"] = bool(m_info.get("is_stale", False))
+        enriched_plans.append(item)
 
-            if orig_date and as_of_date and f"전일 종가({orig_date}):" in new_msg:
-                new_msg = new_msg.replace(
-                    f"전일 종가({orig_date}):",
-                    f"전일 종가({as_of_date}):",
-                )
+    sep = "-" * 50
+    blocks = [_format_single_plan(p, generated_str) for p in enriched_plans]
+    body = f"\n{sep}\n".join(blocks)
+    summary = f"{body}\n📌통합예산: ${combined_budget:,.2f}"
+    return [summary]
 
-            if is_stale and f"[{ticker} " in new_msg:
-                warn_line = f"  * 주의: 일봉 최신일({as_of_date}) 지연으로 보조 시세 반영됨"
-                if warn_line not in new_msg:
-                    lines = new_msg.splitlines()
-                    for idx, line in enumerate(lines):
-                        if line.startswith(f"[{ticker} "):
-                            lines.insert(idx + 1, warn_line)
-                            break
-                    new_msg = "\n".join(lines)
 
-        updated_messages.append(new_msg)
-
-    return updated_messages
+def send_discord_message(webhook_url: str, content: str, timeout: float = DEFAULT_DISCORD_TIMEOUT) -> None:
+    """디스코드 웹훅으로 메시지를 전송한다."""
+    payload = json.dumps({"content": content}).encode("utf-8")
+    req = request.Request(
+        url=webhook_url,
+        data=payload,
+        headers={
+            "Content-Type": "application/json",
+            "User-Agent": "Mozilla/5.0",
+        },
+        method="POST",
+    )
+    with request.urlopen(req, timeout=timeout) as resp:
+        if resp.status not in (200, 204):
+            raise RuntimeError(f"디스코드 웹훅 응답 오류: HTTP {resp.status}")
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -236,9 +293,9 @@ def main(argv: list[str] | None = None) -> int:
     messages = format_discord_messages(
         plans=plans,
         combined_budget=combined_budget,
+        market_map=market_map,
         generated_at_kst=now_kst,
     )
-    messages = inject_date_metadata_into_messages(messages, plans, market_map)
 
     for idx, msg in enumerate(messages):
         if idx > 0:
