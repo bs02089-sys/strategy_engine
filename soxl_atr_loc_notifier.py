@@ -8,22 +8,6 @@ from zoneinfo import ZoneInfo
 
 STATE_FILE = "soxl_portfolio_state.json"
 
-# 종목별 전략 파라미터
-STRATEGY_CONFIG = {
-    "SOXL": {
-        "buy_atr_mult": 3.0,
-        "sell_atr_mult": 1.5,
-        "base_buy_ratio": 0.35,   # 운영현금 대비 1회 기본 매수 비율
-        "base_sell_ratio": 0.10,  # 보유수량 대비 1회 기본 매도 비율
-    },
-    "TQQQ": {
-        "buy_atr_mult": 1.0,
-        "sell_atr_mult": 1.5,
-        "base_buy_ratio": 0.35,
-        "base_sell_ratio": 0.04,
-    },
-}
-
 
 def load_portfolio_state(filepath: str) -> dict:
     with open(filepath, "r", encoding="utf-8") as f:
@@ -73,10 +57,14 @@ def get_market_data(ticker: str) -> dict:
 
 
 def calculate_order_plan(ticker: str, state: dict, market: dict) -> dict:
-    cfg = STRATEGY_CONFIG[ticker]
     effective_baseline = float(state["baseline"])
     shares = int(state["shares"])
     operating_cash = float(state["operating_cash"])
+
+    buy_atr_mult = float(state["buy_atr_mult"])
+    sell_atr_mult = float(state["sell_atr_mult"])
+    base_buy_ratio = float(state["base_buy_ratio"])
+    base_sell_ratio = float(state["base_sell_ratio"])
 
     e_price = effective_baseline / shares if shares > 0 else market["close"]
     health = (operating_cash / effective_baseline) * 100.0 if effective_baseline > 0 else 0.0
@@ -90,14 +78,13 @@ def calculate_order_plan(ticker: str, state: dict, market: dict) -> dict:
         buy_multiplier = 1.0
 
     # LOC 지정가 계산
-    buy_loc = max(0.01, round(e_price - (cfg["buy_atr_mult"] * market["atr14"]), 2))
-    sell_loc = round(e_price + (cfg["sell_atr_mult"] * market["atr14"]), 2)
+    buy_loc = max(0.01, round(e_price - (buy_atr_mult * market["atr14"]), 2))
+    sell_loc = round(e_price + (sell_atr_mult * market["atr14"]), 2)
 
     # 매수 수량 및 금액
     if buy_multiplier > 0:
-        alloc_cash = operating_cash * cfg["base_buy_ratio"] * buy_multiplier
+        alloc_cash = operating_cash * base_buy_ratio * buy_multiplier
         buy_qty = int(alloc_cash // buy_loc)
-        # 최소 1주 이상 예산이 충분한지 확인
         if buy_qty == 0 and operating_cash >= buy_loc:
             buy_qty = 1
     else:
@@ -106,7 +93,7 @@ def calculate_order_plan(ticker: str, state: dict, market: dict) -> dict:
     buy_amount = round(buy_qty * buy_loc, 2)
 
     # 매도 수량 및 금액
-    sell_qty = max(1, int(round(shares * cfg["base_sell_ratio"]))) if shares > 0 else 0
+    sell_qty = max(1, int(round(shares * base_sell_ratio))) if shares > 0 else 0
     sell_amount = round(sell_qty * sell_loc, 2)
 
     expected_profit = round((sell_loc - e_price) * sell_qty, 2) if sell_loc > e_price else 0.0
@@ -177,11 +164,9 @@ def main():
     portfolio = load_portfolio_state(STATE_FILE)
     plans = []
 
-    for ticker in ["SOXL", "TQQQ"]:
-        if ticker not in portfolio:
-            continue
+    for ticker, state in portfolio.items():
         market = get_market_data(ticker)
-        plan = calculate_order_plan(ticker, portfolio[ticker], market)
+        plan = calculate_order_plan(ticker, state, market)
         plans.append(plan)
 
     message = format_discord_message(plans)
