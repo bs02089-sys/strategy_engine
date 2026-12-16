@@ -136,8 +136,10 @@ def fetch_verified_ohlc(
     as_of_date = last_df.index[-1].date()
     fallback_px = _latest_fast_price(ticker)
     if fallback_px is not None and as_of_date < expected_date:
-        last_df.iloc[-1, last_df.columns.get_loc("Close")] = fallback_px
-        return last_df, as_of_date, True
+        updated_df = last_df.copy()
+        updated_df["Close"] = updated_df["Close"].astype(float)
+        updated_df.loc[updated_df.index[-1], "Close"] = float(fallback_px)
+        return updated_df, as_of_date, True
 
     return last_df, as_of_date, (as_of_date < expected_date)
 
