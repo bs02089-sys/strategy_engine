@@ -38,11 +38,11 @@ permissions:
 
 jobs:
   docker-verify:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: 러너 디스크 확인
         # 실측 결과 ubuntu-24.04 러너는 145G 중 105G 가 비어 있었다.
@@ -64,7 +64,7 @@ jobs:
         # 참고: 이전 2.74GB Playwright 이미지에서는 반대였다. 베이스 레이어를
         # load:true 로 로컬 데몬에 옮기는 비용이 55초라 캐시 이득을 넘어섰다.
         # 이미지가 작아지면서 캐시가 이득으로 뒤집혔다.
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: scrapling-project
           tags: scrapling-demo:latest
@@ -184,7 +184,7 @@ jobs:
 
       - name: 실패 시 로그 업로드
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: scrapling-logs
           path: |
