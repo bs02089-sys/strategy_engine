@@ -29,6 +29,15 @@ DEFAULT_ENV_PATH = Path(".env")
 DEFAULT_DISCORD_TIMEOUT = 15.0
 
 
+def _get_val(obj: Any, key: str, default: Any = None) -> Any:
+    """dict 또는 객체(예: TickerEntry)에서 값을 안전하게 가져온다."""
+    if obj is None:
+        return default
+    if isinstance(obj, dict):
+        return obj.get(key, default)
+    return getattr(obj, key, default)
+
+
 def load_env_file(env_path: Path) -> None:
     """지정된 .env 파일에서 KEY=VALUE 환경변수를 읽어 os.environ에 반영한다."""
     if env_path is None or not env_path.exists():
@@ -134,15 +143,25 @@ def fetch_verified_ohlc(
 
 
 def fetch_market_map(
-    entries: list[dict[str, Any]],
+    entries: list[Any],
     now_kst: datetime | None = None,
 ) -> dict[str, dict[str, Any]]:
     """종목별 시세와 Wilder ATR을 계산해 반환한다."""
     market_map: dict[str, dict[str, Any]] = {}
     for entry in entries:
-        ticker = str(entry["ticker"]).upper()
-        period = str(entry.get("lookback_period", "2y"))
-        atr_period = int(entry.get("atr_period", 14))
+        ticker = str(_get_val(entry, "ticker", "")).upper()
+        if not ticker:
+            continue
+
+        cfg = _get_val(entry, "cfg") or _get_val(entry, "config") or {}
+        period = str(
+            _get_val(entry, "lookback_period")
+            or _get_val(cfg, "lookback_period", "2y")
+        )
+        atr_period = int(
+            _get_val(entry, "atr_period")
+            or _get_val(cfg, "atr_period", 14)
+        )
 
         raw_df, as_of_date, is_stale = fetch_verified_ohlc(
             ticker=ticker,
@@ -165,36 +184,39 @@ def fetch_market_map(
     return market_map
 
 
-def _format_single_plan(plan: dict[str, Any], generated_str: str) -> str:
-    """단일 종목 주문 계획 딕셔너리를 알림 텍스트로 포맷한다."""
-    ticker = str(plan.get("ticker", "")).upper()
-    buy_mult = float(plan.get("buy_atr_mult", plan.get("buy_mult", 0.0)))
-    sell_mult = float(plan.get("sell_atr_mult", plan.get("sell_mult", 0.0)))
-    m_val = float(plan.get("m_factor", plan.get("m", 0.5)))
+def _format_single_plan(plan: Any, generated_str: str) -> str:
+    """단일 종목 주문 계획(dict 또는 객체)을 알림 텍스트로 포맷한다."""
+    ticker = str(_get_val(plan, "ticker", "")).upper()
+    buy_mult = float(_get_val(plan, "buy_atr_mult", _get_val(plan, "buy_mult", 0.0)))
+    sell_mult = float(_get_val(plan, "sell_atr_mult", _get_val(plan, "sell_mult", 0.0)))
+    m_val = float(_get_val(plan, "m_factor", _get_val(plan, "m", 0.5)))
 
-    close_date = str(plan.get("as_of_date") or plan.get("prev_close_date") or "")
-    close_px = float(plan.get("prev_close", plan.get("close", 0.0)))
-    atr_val = float(plan.get("atr", 0.0))
-    atr_pct = float(plan.get("atr_pct", 0.0)) * 100.0
+    close_date = str(
+        _get_val(plan, "as_of_date")
+        or _get_val(plan, "prev_close_date", "")
+    )
+    close_px = float(_get_val(plan, "prev_close", _get_val(plan, "close", 0.0)))
+    atr_val = float(_get_val(plan, "atr", 0.0))
+    atr_pct = float(_get_val(plan, "atr_pct", 0.0)) * 100.0
 
-    shares = int(plan.get("shares", 0))
-    cash = float(plan.get("operating_cash", plan.get("cash", 0.0)))
-    baseline = float(plan.get("baseline", 0.0))
-    eq_price = float(plan.get("equilibrium_price", plan.get("eq_price", 0.0)))
+    shares = int(_get_val(plan, "shares", 0))
+    cash = float(_get_val(plan, "operating_cash", _get_val(plan, "cash", 0.0)))
+    baseline = float(_get_val(plan, "baseline", 0.0))
+    eq_price = float(_get_val(plan, "equilibrium_price", _get_val(plan, "eq_price", 0.0)))
 
-    health_pct = float(plan.get("health_pct", 0.0))
-    bm_pct = float(plan.get("buy_factor_pct", plan.get("bm_pct", 0.0)))
-    tx_size = float(plan.get("tx_size", plan.get("target_tx", 0.0)))
+    health_pct = float(_get_val(plan, "health_pct", 0.0))
+    bm_pct = float(_get_val(plan, "buy_factor_pct", _get_val(plan, "bm_pct", 0.0)))
+    tx_size = float(_get_val(plan, "tx_size", _get_val(plan, "target_tx", 0.0)))
 
-    buy_limit = float(plan.get("buy_limit", 0.0))
-    buy_qty = int(plan.get("buy_qty", 0))
-    buy_amt = float(plan.get("buy_amount", buy_qty * buy_limit))
+    buy_limit = float(_get_val(plan, "buy_limit", 0.0))
+    buy_qty = int(_get_val(plan, "buy_qty", 0))
+    buy_amt = float(_get_val(plan, "buy_amount", buy_qty * buy_limit))
 
-    sell_limit = float(plan.get("sell_limit", 0.0))
-    sell_qty = int(plan.get("sell_qty", 0))
-    sell_amt = float(plan.get("sell_amount", sell_qty * sell_limit))
-    est_income = float(plan.get("expected_income", 0.0))
-    total_budget = float(plan.get("total_budget", buy_amt + sell_amt))
+    sell_limit = float(_get_val(plan, "sell_limit", 0.0))
+    sell_qty = int(_get_val(plan, "sell_qty", 0))
+    sell_amt = float(_get_val(plan, "sell_amount", sell_qty * sell_limit))
+    est_income = float(_get_val(plan, "expected_income", 0.0))
+    total_budget = float(_get_val(plan, "total_budget", buy_amt + sell_amt))
 
     lines = [
         f"[{ticker} ATR14 LOC 주문 계획] ({generated_str})",
@@ -208,7 +230,7 @@ def _format_single_plan(plan: dict[str, Any], generated_str: str) -> str:
         f"- 총예산: ${total_budget:,.2f}",
     ]
 
-    if bool(plan.get("is_stale", False)):
+    if bool(_get_val(plan, "is_stale", False)):
         lines.insert(1, f"  * 주의: 일봉 최신일({close_date}) 지연으로 보조 시세 반영됨")
 
     if health_pct < 50.0:
@@ -218,7 +240,7 @@ def _format_single_plan(plan: dict[str, Any], generated_str: str) -> str:
 
 
 def format_discord_messages(
-    plans: list[dict[str, Any]],
+    plans: list[Any],
     combined_budget: float,
     market_map: dict[str, dict[str, Any]],
     generated_at_kst: datetime,
@@ -228,8 +250,14 @@ def format_discord_messages(
     enriched_plans: list[dict[str, Any]] = []
 
     for plan in plans:
-        item = dict(plan)
-        ticker = str(item.get("ticker", "")).upper()
+        if isinstance(plan, dict):
+            item = dict(plan)
+        elif hasattr(plan, "__dict__"):
+            item = dict(vars(plan))
+        else:
+            item = {"ticker": _get_val(plan, "ticker", "")}
+
+        ticker = str(_get_val(item, "ticker", "")).upper()
         m_info = market_map.get(ticker, {})
         if m_info.get("as_of_date"):
             item["as_of_date"] = m_info["as_of_date"]
