@@ -1,5 +1,6 @@
 import os
 import json
+from pathlib import Path
 import requests
 import yfinance as yf
 import pandas as pd
@@ -7,6 +8,33 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 
 STATE_FILE = "soxl_portfolio_state.json"
+
+
+def load_env_file():
+    """스크립트 위치 및 현재 작업 디렉터리의 .env에서 DISCORD_WEBHOOK을 로드"""
+    candidates = [
+        Path(__file__).resolve().parent / ".env",
+        Path.cwd() / ".env",
+    ]
+    env_path = next((p for p in candidates if p.is_file()), None)
+    if not env_path:
+        return
+
+    try:
+        from dotenv import load_dotenv
+        load_dotenv(env_path, override=False)
+    except ImportError:
+        for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, val = line.split("=", 1)
+            key = key.strip()
+            val = val.strip().strip('"').strip("'")
+            os.environ.setdefault(key, val)
+
+
+load_env_file()
 
 
 def load_portfolio_state(filepath: str) -> dict:
