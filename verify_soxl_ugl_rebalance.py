@@ -1,4 +1,4 @@
-"""SOXL + UGL 50:50 리밸런싱 검증 스크립트 (최근 6년 국면별 MDD·회복기간·수익률 비교)."""
+"""SOXL + UGL 50:50 리밸런싱 검증 스크립트 (최근 6년 국면별 MDD·회복기간·거래비용·시작일 민감도)."""
 
 from __future__ import annotations
 
@@ -74,6 +74,7 @@ def simulate_rebalance(
     w_a_hist = np.zeros(n, dtype=float)
     rebalanced_flags = np.zeros(n, dtype=bool)
     turnover_hist = np.zeros(n, dtype=float)
+    cum_fee_hist = np.zeros(n, dtype=float)
 
     init_fee = initial_capital * fee_rate
     net_init = max(0.0, initial_capital - init_fee)
@@ -82,6 +83,7 @@ def simulate_rebalance(
     equity[0] = shares_a * a_vals[0] + shares_b * b_vals[0]
     w_a_hist[0] = (shares_a * a_vals[0]) / equity[0] if equity[0] > 0 else weight_a
     turnover_hist[0] = initial_capital
+    cum_fee_hist[0] = init_fee
 
     for i in range(1, n):
         curr_a = shares_a * a_vals[i]
@@ -110,8 +112,10 @@ def simulate_rebalance(
             equity[i] = total_after
             rebalanced_flags[i] = True
             turnover_hist[i] = traded_notional
+            cum_fee_hist[i] = cum_fee_hist[i - 1] + fee
         else:
             equity[i] = total_before
+            cum_fee_hist[i] = cum_fee_hist[i - 1]
 
         w_a_hist[i] = ((shares_a * a_vals[i]) / equity[i]) if equity[i] > 0 else 0.0
 
@@ -121,6 +125,7 @@ def simulate_rebalance(
             "weight_a": w_a_hist,
             "rebalanced": rebalanced_flags,
             "turnover": turnover_hist,
+            "cum_fee": cum_fee_hist,
         },
         index=dates,
     )
@@ -184,6 +189,7 @@ def summarize_metrics(sim: pd.DataFrame, label: str) -> dict[str, Any]:
         "고점회복일": mdd_info["recovery_date"],
         "고점대비회복일수": mdd_info["recovery_days_from_peak"],
         "리밸런싱횟수": int(sim["rebalanced"].sum()),
+        "누적비용($)": round(float(sim["cum_fee"].iloc[-1]), 2),
     }
 
 
@@ -217,20 +223,24 @@ def regime_breakdown(sims: dict[str, pd.DataFrame]) -> pd.DataFrame:
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="SOXL + UGL 50:50 리밸런싱 6년 검증기")
+    parser = argparse.ArgumentParser(description="SOXL + UGL 50:50 리밸런싱 검증기")
     parser.add_argument("--ticker-a", default="SOXL", help="자산 A 티커 (기본: SOXL)")
     parser.add_argument("--ticker-b", default="UGL", help="자산 B 티커 (기본: UGL)")
     parser.add_argument("--weight-a", type=float, default=0.50, help="자산 A 목표 비중 (기본: 0.50)")
     parser.add_argument("--years", type=int, default=6, help="검증 연수 (기본: 6)")
+    parser.add_argument("--start-date", default="", help="직접 시작일 지정 YYYY-MM-DD (선택)")
     parser.add_argument("--capital", type=float, default=100_000.0, help="초기 자본금 (기본: 100000)")
-    parser.add_argument("--fee-bps", type=float, default=0.0, help="거래비용 bps (예: 5 = 0.05 pct)")
+    parser.add_argument("--fee-bps", type=float, default=5.0, help="거래비용 bps (기본: 5 = 0.05 pct)")
     return parser.parse_args()
 
 
 def main() -> int:
     args = parse_args()
     end_dt = date.today()
-    start_dt = end_dt - timedelta(days=int(round(args.years * 365.25)))
+    if args.start_date:
+        start_dt = date.fromisoformat(args.start_date)
+    else:
+        start_dt = end_dt - timedelta(days=int(round(args.years * 365.25)))
 
     px_a = fetch_close_series(args.ticker_a.upper(), start_dt, end_dt)
     px_b = fetch_close_series(args.ticker_b.upper(), start_dt, end_dt)
@@ -254,7 +264,10 @@ def main() -> int:
     summary_df = pd.DataFrame([summarize_metrics(df, lbl) for lbl, df in sims.items()])
     regime_df = regime_breakdown(sims)
 
-    print(f"=== {args.ticker_a.upper()} + {args.ticker_b.upper()} 검증 기간: {sims[next(iter(sims))].index[0].strftime('%Y-%m-%d')} ~ {sims[next(iter(sims))].index[-1].strftime('%Y-%m-%d')} ===")
+    actual_start = sims[next(iter(sims))].index[0].strftime("%Y-%m-%d")
+    actual_end = sims[next(iter(sims))].index[-1].strftime("%Y-%m-%d")
+
+    print(f"=== {args.ticker_a.upper()} + {args.ticker_b.upper()} 검증 기간: {actual_start} ~ {actual_end} (비용: {args.fee_bps} bps) ===")
     print("\n[전체 기간 요약]")
     print(summary_df.to_string(index=False))
     print("\n[연도/국면별 수익률 및 구간 MDD]")
