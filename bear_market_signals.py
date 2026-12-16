@@ -46,7 +46,7 @@ import tempfile
 import warnings
 from dataclasses import dataclass, field
 from io import BytesIO, StringIO
-from typing import Callable, Literal, Optional
+from typing import Callable, Literal, Optional, cast
 
 import pandas as pd
 import requests
@@ -166,7 +166,7 @@ def _close_frame(raw: Optional[pd.DataFrame]) -> pd.DataFrame:
 
 def _empty_symbols(data: pd.DataFrame, symbols: list[str]) -> list[str]:
     """데이터가 전혀 없는(컬럼 없음 또는 전 행 NaN) 심볼 목록."""
-    return [s for s in symbols if s not in data.columns or not data[s].notna().any()]
+    return [s for s in symbols if s not in data.columns or not bool(data[s].notna().any())]
 
 
 def download_closes_raw(symbols: list[str], period: str, retries: int = 3) -> pd.DataFrame:
@@ -465,8 +465,8 @@ def _latest_cape_from_sheet(raw: pd.DataFrame) -> tuple[float, datetime.date, st
         hdr_row, hdr_col = located
 
     body = raw.iloc[hdr_row + 1:]
-    cape_s = pd.to_numeric(body.iloc[:, hdr_col], errors="coerce")
-    date_s = pd.to_numeric(body.iloc[:, 0], errors="coerce")   # 2023.1 = 2023년 10월
+    cape_s = cast(pd.Series, pd.to_numeric(body.iloc[:, hdr_col], errors="coerce"))
+    date_s = cast(pd.Series, pd.to_numeric(body.iloc[:, 0], errors="coerce"))   # 2023.1 = 2023년 10월
     valid = cape_s.notna() & date_s.notna()
     if not valid.any():
         raise ValueError("CAPE 값 없음")
