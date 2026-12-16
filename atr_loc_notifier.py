@@ -23,6 +23,7 @@ from atr_core_rules import (
     TickerEntry,
     attach_wilder_atr,
     compute_portfolio_plans,
+    download_daily_raw,
     load_dotenv,
     load_portfolio_entries,
     summarize_portfolio_plans,
@@ -49,30 +50,14 @@ def expected_latest_trading_date(now_kst: datetime | None = None) -> date:
     return d
 
 
-def _fetch_raw_ohlc(ticker: str, period: str) -> pd.DataFrame:
-    """yfinance로 일봉 OHLC 데이터를 조회한다."""
-    df = yf.download(
-        tickers=ticker,
-        period=period,
-        interval="1d",
-        auto_adjust=True,
-        progress=False,
-        threads=False,
-    )
-    if df is None or df.empty:
-        hist = yf.Ticker(ticker).history(period=period, interval="1d", auto_adjust=True)
-        return hist if hist is not None else pd.DataFrame()
-
-    if isinstance(df.columns, pd.MultiIndex):
-        df.columns = df.columns.get_level_values(0)
-    return df
-
-
 def _latest_fast_price(ticker: str) -> float | None:
-    """일봉 마지막 봉이 지연될 때 fast_info 기준 최근 시세를 보조로 가져온다."""
+    """일봉 마지막 봉이 지연될 때 fast_info 기준 최근 시세를 보조로 가져온다.
+
+    previousClose 는 다른 세션 값이 오는 경우가 있어 쓰지 않는다.
+    """
     try:
         info = yf.Ticker(ticker).fast_info
-        for key in ("lastPrice", "regularMarketPrice", "previousClose"):
+        for key in ("lastPrice", "regularMarketPrice"):
             val = info.get(key) if hasattr(info, "get") else getattr(info, key, None)
             if val is not None and float(val) > 0:
                 return float(val)
@@ -87,16 +72,19 @@ def fetch_verified_ohlc(
     max_retries: int = 4,
     retry_delay_sec: float = 2.0,
     now_kst: datetime | None = None,
-) -> tuple[pd.DataFrame, date, bool]:
+) -> tuple[pd.DataFrame, date, bool, float | None]:
     """기대 최신 거래일 반영 여부를 확인하며 OHLC를 조회한다.
 
-    반환값: (df, as_of_date, is_stale)
+    반환값: (df, price_date, is_stale, fallback_px)
+    - df 는 확정된 일봉만 담는다 (미확정 마지막 봉은 버리고 직전 확정 봉 Close 를 덮어쓰지 않는다).
+    - 보조 시세를 쓰면 price_date 를 기대 거래일로 두고 fallback_px 를 함께 돌려준다.
+    - 보조 시세가 없으면 price_date 는 마지막 확정 봉 날짜이고 fallback_px 는 None 이다.
     """
     expected_date = expected_latest_trading_date(now_kst)
     last_df: pd.DataFrame | None = None
 
     for attempt in range(max_retries):
-        df = _fetch_raw_ohlc(ticker, period)
+        df = download_daily_raw(ticker, period)
         if df is not None and not df.empty:
             cleaned = df.copy()
             cleaned.index = pd.to_datetime(cleaned.index).tz_localize(None)
@@ -105,7 +93,7 @@ def fetch_verified_ohlc(
                 last_df = cleaned
                 last_date = cleaned.index[-1].date()
                 if last_date >= expected_date:
-                    return cleaned, last_date, False
+                    return cleaned, last_date, False, None
 
         if attempt < max_retries - 1:
             pytime.sleep(retry_delay_sec * (attempt + 1))
@@ -113,15 +101,12 @@ def fetch_verified_ohlc(
     if last_df is None or last_df.empty:
         raise RuntimeError(f"{ticker} OHLC 데이터를 불러오지 못했습니다.")
 
-    as_of_date = last_df.index[-1].date()
+    last_date = last_df.index[-1].date()
     fallback_px = _latest_fast_price(ticker)
-    if fallback_px is not None and as_of_date < expected_date:
-        updated_df = last_df.copy()
-        updated_df["Close"] = updated_df["Close"].astype(float)
-        updated_df.loc[updated_df.index[-1], "Close"] = float(fallback_px)
-        return updated_df, as_of_date, True
+    if fallback_px is not None and last_date < expected_date:
+        return last_df, expected_date, True, float(fallback_px)
 
-    return last_df, as_of_date, (as_of_date < expected_date)
+    return last_df, last_date, (last_date < expected_date), None
 
 
 def fetch_market_map(
@@ -135,22 +120,26 @@ def fetch_market_map(
         period = str(entry.cfg.get("lookback_period", "2y"))
         atr_period = int(entry.cfg.get("atr_period", 14))
 
-        raw_df, as_of_date, is_stale = fetch_verified_ohlc(
+        raw_df, as_of_date, is_stale, fallback_px = fetch_verified_ohlc(
             ticker=ticker,
             period=period,
             now_kst=now_kst,
         )
         atr_df = attach_wilder_atr(raw_df, atr_period).dropna(subset=["ATR"])
+        if atr_df.empty:
+            raise RuntimeError(f"{ticker} ATR 계산에 필요한 일봉 데이터가 부족합니다.")
         latest = atr_df.iloc[-1]
-        close_px = float(latest["Close"])
+        close_px = float(fallback_px) if fallback_px is not None else float(latest["Close"])
         atr_val = float(latest["ATR"])
         date_str = as_of_date.isoformat()
+        last_bar_date = f"{atr_df.index[-1]:%Y-%m-%d}"
 
         market_map[ticker] = {
             "df": atr_df,
             "date": date_str,
-            "as_of_date": date_str,
+            "last_bar_date": last_bar_date,
             "is_stale": is_stale,
+            "used_fallback": fallback_px is not None,
             "close": close_px,
             "atr": atr_val,
             "atr_pct": (atr_val / close_px) if close_px > 0 else 0.0,
@@ -207,7 +196,15 @@ def _format_single_item(item: dict[str, Any], generated_str: str) -> str:
     ]
 
     if bool(item.get("is_stale", False)):
-        lines.insert(1, f"  * 주의: 일봉 최신일({close_date}) 지연으로 보조 시세 반영됨")
+        last_bar_date = str(item.get("last_bar_date", close_date))
+        if bool(item.get("used_fallback", False)):
+            lines.insert(
+                1,
+                f"  * 주의: 일봉 최신일({last_bar_date}) 미확정 — {close_date} 보조 시세 반영됨"
+                f" (ATR14는 {last_bar_date} 기준)",
+            )
+        else:
+            lines.insert(1, f"  * 주의: 일봉 최신일({last_bar_date}) 지연 — 보조 시세 없음")
 
     for note in plan.get("notes") or []:
         lines.append(f"  * 참고: {note}")
@@ -231,7 +228,9 @@ def format_discord_messages(
         m_info = market_map.get(ticker, {})
         if m_info.get("date"):
             copied["date"] = m_info["date"]
+        copied["last_bar_date"] = str(m_info.get("last_bar_date", copied.get("date", "")))
         copied["is_stale"] = bool(m_info.get("is_stale", False))
+        copied["used_fallback"] = bool(m_info.get("used_fallback", False))
         enriched_items.append(copied)
 
     combined_budget = float(summary_stats.get("combined_budget", 0.0))

@@ -10,11 +10,12 @@ import numpy as np
 import pandas as pd
 
 from atr_core_rules import (
-    HEALTH_FULL_BUY,
     STATE_FILE_PATH,
     attach_wilder_atr,
+    compute_health,
     compute_order_levels,
     fetch_ohlc,
+    income_for_sale,
     load_state_and_config,
 )
 
@@ -38,7 +39,7 @@ def simulate_threshold(
 ) -> dict[str, Any]:
     """단일 현금건강도 임계치에 대해 6년 일별 LOC 체결 및 현금건강도 경로를 시뮬레이션한다."""
     cfg = dict(base_cfg)
-    cfg["health_threshold"] = float(threshold)
+    cfg["health_full_buy"] = float(threshold)
 
     baseline_b = float(base_state["baseline"])
     shares_n = int(base_state["shares"])
@@ -53,8 +54,6 @@ def simulate_threshold(
 
     for i, row in enumerate(df.itertuples()):
         close_px = float(row.Close)
-        low_px = float(row.Low)
-        high_px = float(row.High)
         atr_val = float(row.ATR)
 
         current_health = (cash_c / baseline_b) if baseline_b > 0 else 1.0
@@ -72,17 +71,6 @@ def simulate_threshold(
                 cfg=cfg,
             )
 
-            # 임계치(threshold)가 기본 0.35와 다를 경우 매수 예산을 임계치 비율에 맞춰 스케일 조정
-            if threshold > 0 and abs(threshold - HEALTH_FULL_BUY) > 1e-9:
-                bm_adj = min(1.0, max(0.0, current_health) / threshold)
-                adj_buy_budget = round(float(plan["tx_size"]) * bm_adj, 2)
-                raw_buy_limit = float(plan.get("buy_limit", 0.0))
-                if raw_buy_limit > 0:
-                    raw_qty = int(np.floor(adj_buy_budget / raw_buy_limit))
-                    affordable = int(np.floor(max(0.0, cash_c) / raw_buy_limit))
-                    plan["buy_qty"] = max(0, min(raw_qty, affordable))
-                    plan["buy_amount"] = round(plan["buy_qty"] * raw_buy_limit, 2)
-
             if int(plan.get("day_one_qty", 0)) > 0:
                 buy_qty = int(plan["day_one_qty"])
                 cost = buy_qty * close_px
@@ -92,20 +80,22 @@ def simulate_threshold(
             else:
                 buy_qty = int(plan.get("buy_qty", 0))
                 buy_limit = float(plan.get("buy_limit", 0.0))
-                if buy_qty > 0 and buy_limit > 0 and (close_px <= buy_limit or low_px <= buy_limit):
-                    exec_px = min(close_px, buy_limit)
-                    actual_qty = min(buy_qty, int(cash_c // exec_px))
+                # LOC: 종가가 매수 지정가 이하일 때 종가로 체결
+                if buy_qty > 0 and buy_limit > 0 and close_px > 0 and close_px <= buy_limit:
+                    actual_qty = min(buy_qty, int(cash_c // close_px))
                     if actual_qty > 0:
-                        cash_c -= actual_qty * exec_px
+                        cash_c -= actual_qty * close_px
                         shares_n += actual_qty
 
                 sell_qty = int(plan.get("sell_qty", 0))
                 sell_limit = float(plan.get("sell_limit", 0.0))
-                if sell_qty > 0 and sell_limit > 0 and (close_px >= sell_limit or high_px >= sell_limit):
-                    exec_px = max(close_px, sell_limit)
+                # LOC: 종가가 매도 지정가 이상일 때 종가로 체결
+                if sell_qty > 0 and sell_limit > 0 and close_px >= sell_limit:
                     actual_qty = min(sell_qty, shares_n)
                     if actual_qty > 0:
-                        cash_c += actual_qty * exec_px
+                        proceeds = actual_qty * close_px
+                        income = income_for_sale(proceeds, compute_health(cash_c, baseline_b))
+                        cash_c += proceeds - income
                         shares_n -= actual_qty
 
         equity_curve[i] = cash_c + shares_n * close_px
@@ -155,7 +145,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--state-file",
         type=Path,
         default=STATE_FILE_PATH,
-        help="포트폴리오 상태 JSON 경로 (기본값: soxl_portfolio_state.json)",
+        help="포트폴리오 상태 JSON 경로 (기본값: portfolio_state.json)",
     )
     parser.add_argument(
         "--period",

@@ -10,6 +10,7 @@ from atr_core_rules import (
     attach_wilder_atr,
     compute_order_levels,
     fetch_ohlc,
+    income_for_sale,
     load_dotenv,
 )
 
@@ -88,8 +89,7 @@ def simulate_pair_orders(
         idx = df.index[i]
         prev_close = float(df["Close"].iloc[i - 1])
         prev_atr = float(df["ATR"].iloc[i - 1])
-        day_low = float(df["Low"].iloc[i])
-        day_high = float(df["High"].iloc[i])
+        day_close = float(df["Close"].iloc[i])
 
         if prev_close <= 0 or prev_atr <= 0:
             continue
@@ -114,25 +114,26 @@ def simulate_pair_orders(
         sell_qty = int(plan["sell_qty"])
         sell_limit = float(plan["sell_limit"])
 
-        # 당일 저가가 매수 지정가 이하이면 정수 매수 체결
-        if buy_qty > 0 and buy_limit > 0 and day_low <= buy_limit:
-            buy_cost = round(buy_qty * buy_limit, 2)
-            if c >= buy_cost:
+        # LOC: 종가가 매수 지정가 이하일 때 종가로 체결
+        if buy_qty > 0 and buy_limit > 0 and day_close > 0 and day_close <= buy_limit:
+            actual_qty = min(buy_qty, int(c // day_close))
+            if actual_qty > 0:
+                buy_cost = round(actual_qty * day_close, 2)
                 c = round(c - buy_cost, 2)
-                n = int(n + buy_qty)
-                order_sizes.loc[idx] = float(buy_qty)
-                order_prices.loc[idx] = buy_limit
+                n = int(n + actual_qty)
+                order_sizes.loc[idx] = float(actual_qty)
+                order_prices.loc[idx] = day_close
                 buy_fills += 1
 
-        # 당일 고가가 매도 지정가 이상이면 정수 매도 체결
-        elif sell_qty > 0 and sell_limit > 0 and day_high >= sell_limit:
-            proceeds = round(sell_qty * sell_limit, 2)
-            income = round(float(plan["income_if_sold"]), 2)
+        # LOC: 종가가 매도 지정가 이상일 때 종가로 체결
+        elif sell_qty > 0 and sell_limit > 0 and day_close >= sell_limit:
+            proceeds = round(sell_qty * day_close, 2)
+            income = round(float(income_for_sale(proceeds, float(plan["health"]))), 2)
             retained = max(0.0, round(proceeds - income, 2))
             c = round(c + retained, 2)
             n = int(n - sell_qty)
             order_sizes.loc[idx] = float(-sell_qty)
-            order_prices.loc[idx] = sell_limit
+            order_prices.loc[idx] = day_close
             sell_fills += 1
 
     final_h_pct = round(min(1.0, max(0.0, c / b)) * 100.0, 1) if b > 0 else 0.0

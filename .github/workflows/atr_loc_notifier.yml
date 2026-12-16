@@ -7,9 +7,9 @@ on:
     - cron: '0 22 * * 1-5'
   workflow_dispatch:  # GitHub Actions 탭에서 수동 즉시 실행 가능
 
-# 수동 실행과 스케줄이 겹쳐 상태 파일 push 가 충돌하는 것을 방지
+# 수동 실행과 스케줄이 겹쳐 알림이 중복 발송되는 것을 방지
 concurrency:
-  group: bear-market-signals
+  group: atr-loc-notifier
   cancel-in-progress: false
 
 jobs:

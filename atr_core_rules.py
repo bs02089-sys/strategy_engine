@@ -197,7 +197,8 @@ def load_state_and_config(path: Path = STATE_FILE_PATH) -> tuple[dict[str, Any],
 # 데이터 및 ATR 계산
 # ─────────────────────────────────────────────
 
-def fetch_ohlc(ticker: str, period: str) -> pd.DataFrame:
+def download_daily_raw(ticker: str, period: str) -> pd.DataFrame:
+    """yfinance 일봉 OHLC 원본을 조회한다 (컬럼 평탄화 포함, 빈 결과는 빈 DataFrame)."""
     df = yf.download(
         ticker,
         period=period,
@@ -207,10 +208,17 @@ def fetch_ohlc(ticker: str, period: str) -> pd.DataFrame:
         threads=False,
     )
     if df is None or df.empty:
-        raise RuntimeError(f"{ticker} 일봉 데이터를 불러오지 못했습니다.")
-
-    if hasattr(df.columns, "nlevels") and df.columns.nlevels > 1:
+        hist = yf.Ticker(ticker).history(period=period, interval="1d", auto_adjust=True)
+        df = hist if hist is not None else pd.DataFrame()
+    if df is not None and not df.empty and hasattr(df.columns, "nlevels") and df.columns.nlevels > 1:
         df.columns = df.columns.get_level_values(0)
+    return df
+
+
+def fetch_ohlc(ticker: str, period: str) -> pd.DataFrame:
+    df = download_daily_raw(ticker, period)
+    if df is None or df.empty:
+        raise RuntimeError(f"{ticker} 일봉 데이터를 불러오지 못했습니다.")
 
     required_cols = ["Open", "High", "Low", "Close"]
     missing = [col for col in required_cols if col not in df.columns]
@@ -284,9 +292,11 @@ def compute_health(cash: float, base: float) -> float:
     return min(1.0, max(0.0, cash / base)) if base > 0 else 0.0
 
 
-def buy_factor(health: float) -> float:
-    """Buy factor BM = min(1, H ÷ 35%)."""
-    return min(1.0, max(0.0, health) / HEALTH_FULL_BUY)
+def buy_factor(health: float, full_buy: float = HEALTH_FULL_BUY) -> float:
+    """Buy factor BM = min(1, H ÷ full_buy). 기본 full_buy = 35%."""
+    if full_buy <= 0:
+        return 0.0
+    return min(1.0, max(0.0, health) / full_buy)
 
 
 def income_for_sale(proceeds: float, health: float) -> float:
@@ -317,7 +327,7 @@ def compute_order_levels(
     atr_pct = (safe_atr / safe_close) if safe_close > 0 else 0.0
     tx_size = round(base * atr_pct * mult_m, 2)
     health = compute_health(safe_cash, base)
-    bm = buy_factor(health)
+    bm = buy_factor(health, float(cfg.get("health_full_buy", HEALTH_FULL_BUY)))
     buy_budget = round(tx_size * bm, 2)
 
     plan: dict[str, Any] = {
