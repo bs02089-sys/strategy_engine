@@ -188,7 +188,6 @@ def _format_single_item(item: dict[str, Any], generated_str: str) -> str:
     sell_limit = float(plan.get("sell_limit", 0.0))
     sell_qty = int(plan.get("sell_qty", 0))
     sell_amt = float(plan.get("sell_amount", 0.0))
-    est_income = float(plan.get("income_if_sold", 0.0))
     total_budget = float(plan.get("total_budget", 0.0))
 
     lines = [
@@ -199,7 +198,7 @@ def _format_single_item(item: dict[str, Any], generated_str: str) -> str:
         f"- 기준선(B): ${baseline:,.2f} | 균형가(E): ${eq_price:,.2f}",
         f"- 현금건강도(H): {health_pct:.1f}% | 매수비율(BM): {bm_pct:.1f}%",
         f"- 매수 {fill_label}: ${buy_limit:,.2f}({buy_qty:,}주/${buy_amt:,.2f})",
-        f"- 매도 {fill_label}: ${sell_limit:,.2f}({sell_qty:,}주/${sell_amt:,.2f}) | 예상수입: ${est_income:,.2f}",
+        f"- 매도 {fill_label}: ${sell_limit:,.2f}({sell_qty:,}주/${sell_amt:,.2f})",
         f"- 총예산: ${total_budget:,.2f}",
     ]
 

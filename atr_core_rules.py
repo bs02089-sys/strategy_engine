@@ -392,7 +392,7 @@ def compute_order_levels(
     plan["total_budget"] = round(plan["buy_amount"] + plan["sell_amount"], 2)
 
     if health < HEALTH_INCOME_MIN:
-        plan["notes"].append("건강도 50% 미만 — 매도 대금 현금 복구 우선 (수입 인출 $0.00)")
+        plan["notes"].append("건강도 50% 미만 — 매도 대금 현금 복구 우선")
 
     return plan
 
