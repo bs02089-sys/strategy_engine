@@ -2,9 +2,8 @@ name: SOXL & TQQQ ATR14 LOC Notifier
 
 on:
   schedule:
-    # 미국 정규장 마감(겨울철 06:00 KST / 서머타임 05:00 KST) 이후 확정 종가 기준 실행
-    # 매일 오전 07:00 KST (UTC 22:00) 실행
-    - cron: '0 22 * * 1-5'
+  # 매일 오전 08:00 KST (UTC 23:00) 실행
+    - cron: '0 23 * * 1-5'
   workflow_dispatch:  # GitHub Actions 탭에서 수동 즉시 실행 가능
 
 # 수동 실행과 스케줄이 겹쳐 알림이 중복 발송되는 것을 방지
