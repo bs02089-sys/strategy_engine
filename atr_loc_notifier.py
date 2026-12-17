@@ -165,7 +165,7 @@ def _format_single_item(item: dict[str, Any], generated_str: str) -> str:
 
     buy_mult = float(cfg.get("buy_atr_mult", 0.0))
     sell_mult = float(cfg.get("sell_atr_mult", 0.0))
-    m_val = float(cfg.get("multiplier_m", 0.50))
+    m_val = float(cfg.get("multiplier_m", 0.25))
     fill_label = FILL_LABELS.get(str(cfg.get("fill_mode", "loc")).lower(), "LOC")
 
     close_date = str(item.get("date", ""))

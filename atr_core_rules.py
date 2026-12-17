@@ -109,7 +109,7 @@ def _parse_ticker_entry(
 
     multiplier_raw = params.get("multiplier_m", params.get("trade_multiplier"))
     if multiplier_raw is None:
-        multiplier_m = 0.50
+        multiplier_m = 0.25
     else:
         multiplier_m = float(multiplier_raw)
 
