@@ -59,10 +59,14 @@ def attach_regime(df: pd.DataFrame) -> pd.DataFrame:
         (ratio >= VOL_HIGH).fillna(False).to_numpy(dtype=bool),
     ]
     choices = ["low", "mid", "high"]
-    regime_vals = np.select(conditions, choices, default=None)
+    regime_vals = np.select(conditions, choices, default="")
 
     df["ATR_RATIO"] = ratio
-    df["REGIME"] = pd.Series(regime_vals, index=df.index, dtype="object")
+    df["REGIME"] = pd.Series(
+        [val if val else None for val in regime_vals],
+        index=df.index,
+        dtype="object",
+    )
     return df
 
 
