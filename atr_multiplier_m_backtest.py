@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from typing import Any
 
+import numpy as np
 import pandas as pd
 import vectorbt as vbt
 
@@ -51,12 +52,17 @@ def attach_regime(df: pd.DataFrame) -> pd.DataFrame:
     atr_pct = df["ATR"] / df["Close"]
     med = atr_pct.rolling(VOL_LOOKBACK, min_periods=60).median()
     ratio = (atr_pct / med).shift(1)
-    regime = pd.Series(float("nan"), index=df.index, dtype="object")
-    regime[ratio <= VOL_LOW] = "low"
-    regime[(ratio > VOL_LOW) & (ratio < VOL_HIGH)] = "mid"
-    regime[ratio >= VOL_HIGH] = "high"
+
+    conditions = [
+        (ratio <= VOL_LOW).fillna(False).to_numpy(dtype=bool),
+        ((ratio > VOL_LOW) & (ratio < VOL_HIGH)).fillna(False).to_numpy(dtype=bool),
+        (ratio >= VOL_HIGH).fillna(False).to_numpy(dtype=bool),
+    ]
+    choices = ["low", "mid", "high"]
+    regime_vals = np.select(conditions, choices, default=None)
+
     df["ATR_RATIO"] = ratio
-    df["REGIME"] = regime
+    df["REGIME"] = pd.Series(regime_vals, index=df.index, dtype="object")
     return df
 
 
@@ -325,12 +331,13 @@ def main() -> None:
         print("\n--- M 별 최고 점수 조합 ---")
         for m_val in MULTIPLIERS:
             sub = tbl[tbl["M"] == m_val]
-            best = sub.loc[sub["_score"].idxmax()]
+            best = sub.sort_values("_score", ascending=False).iloc[0]
+            score = float(best["_score"])  # type: ignore[arg-type]
             print(
                 f"[{ticker}] M={m_val:.2f} → {best['조합']} | "
                 f"수익률 {best['총수익률(%)']}% | MDD {best['최대낙폭(%)']}% | "
                 f"샤프 {best['샤프비율']} | 건강도 {best['최종건강도(%)']}% | "
-                f"점수 {best['_score']:.2f}"
+                f"점수 {score:.2f}"
             )
 
     combined = pd.concat(all_tables, ignore_index=True)
