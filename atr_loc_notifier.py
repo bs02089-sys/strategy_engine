@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from datetime import date, datetime, time, timedelta
+import functools
 import json
 import os
 from pathlib import Path
@@ -12,8 +13,6 @@ import time as pytime
 from typing import Any
 from urllib import request
 from zoneinfo import ZoneInfo
-
-import functools
 
 import pandas as pd
 import pandas_market_calendars as mcal
@@ -156,6 +155,29 @@ def fetch_market_map(
     return market_map
 
 
+def _format_shadow_line(cfg: dict[str, Any], plan: dict[str, Any], eq_price: float) -> str | None:
+    """Shadow 밴드 비교 라인 1줄을 생성한다."""
+    shadow = plan.get("shadow")
+    if not isinstance(shadow, dict) or not shadow or eq_price <= 0:
+        return None
+    if not bool(cfg.get("shadow_band_enabled", True)):
+        return None
+
+    mode_name = str(shadow.get("band_mode") or cfg.get("band_mode") or "symmetric")
+    shadow_label = str(shadow.get("shadow_label") or "ref")
+    s_buy = float(shadow.get("shadow_buy_limit", 0.0))
+    s_sell = float(shadow.get("shadow_sell_limit", 0.0))
+    h_buy = float(shadow.get("h_buy_mult", 1.0))
+    h_sell = float(shadow.get("h_sell_mult", 1.0))
+
+    s_buy_str = f"${s_buy:,.2f}" if s_buy > 0 else "N/A"
+    s_sell_str = f"${s_sell:,.2f}" if s_sell > 0 else "N/A"
+    return (
+        f"- Shadow({mode_name} -> {shadow_label} | hB={h_buy:.2f}, hS={h_sell:.2f}): "
+        f"매수 {s_buy_str} / 매도 {s_sell_str}"
+    )
+
+
 def _format_single_item(item: dict[str, Any], generated_str: str) -> str:
     """compute_portfolio_plans 반환 항목 1개를 알림 텍스트로 포맷한다."""
     ticker = str(item.get("ticker", "")).upper()
@@ -201,6 +223,10 @@ def _format_single_item(item: dict[str, Any], generated_str: str) -> str:
         f"- 매도 {fill_label}: ${sell_limit:,.2f}({sell_qty:,}주/${sell_amt:,.2f})",
         f"- 총예산: ${total_budget:,.2f}",
     ]
+
+    shadow_line = _format_shadow_line(cfg, plan, eq_price)
+    if shadow_line:
+        lines.append(shadow_line)
 
     if bool(item.get("is_stale", False)):
         last_bar_date = str(item.get("last_bar_date", close_date))

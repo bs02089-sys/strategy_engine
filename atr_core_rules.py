@@ -35,6 +35,30 @@ INCOME_RATE = 0.50          # income = 매도대금 × 50% × H
 FILL_LABELS = {"loc": "LOC", "limit": "지정가"}
 
 
+@dataclass(frozen=True)
+class BandProfile:
+    mode: str = "symmetric"  # "symmetric" | "asymmetric_clamped"
+    clamp_low: float = 0.5
+    clamp_high: float = 1.8
+    shadow_enabled: bool = True
+
+
+DEFAULT_BAND_PROFILES: dict[str, BandProfile] = {
+    "SOXL": BandProfile(
+        mode="asymmetric_clamped",
+        clamp_low=0.5,
+        clamp_high=1.8,
+        shadow_enabled=True,
+    ),
+    "TQQQ": BandProfile(
+        mode="symmetric",
+        clamp_low=0.5,
+        clamp_high=1.8,
+        shadow_enabled=True,
+    ),
+}
+
+
 @dataclass
 class TickerEntry:
     ticker: str
@@ -88,6 +112,18 @@ def parse_fill_mode(value: Any) -> str:
     return mapping[key]
 
 
+def parse_band_mode(value: Any, ticker: str = "") -> str:
+    if value is None or str(value).strip() == "":
+        prof = DEFAULT_BAND_PROFILES.get(ticker.upper())
+        return prof.mode if prof is not None else "symmetric"
+    key = str(value).strip().lower()
+    if key not in {"symmetric", "asymmetric_clamped"}:
+        raise ValueError(
+            f"[{ticker}] band_mode 는 symmetric 또는 asymmetric_clamped 여야 합니다: {value!r}"
+        )
+    return key
+
+
 def _parse_ticker_entry(
     raw: dict[str, Any],
     default_ticker: str | None = None,
@@ -116,6 +152,14 @@ def _parse_ticker_entry(
     if multiplier_m <= 0:
         raise ValueError(f"[{ticker}] multiplier_m 은 0보다 커야 합니다: {multiplier_m}")
 
+    default_prof = DEFAULT_BAND_PROFILES.get(ticker, BandProfile())
+    clamp_low = float(params.get("band_clamp_low", default_prof.clamp_low))
+    clamp_high = float(params.get("band_clamp_high", default_prof.clamp_high))
+    if clamp_low <= 0 or clamp_high < clamp_low:
+        raise ValueError(
+            f"[{ticker}] 밴드 클램프 범위가 유효하지 않습니다: {clamp_low} ~ {clamp_high}"
+        )
+
     state: dict[str, Any] = {
         "ticker": ticker,
         "baseline": float(_require_key(raw, "baseline", ticker)),
@@ -136,6 +180,12 @@ def _parse_ticker_entry(
         "keep_min_one_share": bool(params.get("keep_min_one_share", True)),
         "fill_mode": parse_fill_mode(
             params.get("execution_mode", params.get("fill_mode", "loc"))
+        ),
+        "band_mode": parse_band_mode(params.get("band_mode"), ticker),
+        "band_clamp_low": clamp_low,
+        "band_clamp_high": clamp_high,
+        "shadow_band_enabled": bool(
+            params.get("shadow_band_enabled", default_prof.shadow_enabled)
         ),
     }
     cfg["baseline_mode"] = "constant" if cfg["use_constant_baseline"] else "card"
@@ -304,6 +354,48 @@ def income_for_sale(proceeds: float, health: float) -> float:
     return proceeds * INCOME_RATE * health if health >= HEALTH_INCOME_MIN else 0.0
 
 
+def compute_shadow_band(
+    e_price: float,
+    atr: float,
+    buy_mult: float,
+    sell_mult: float,
+    health: float,
+    band_mode: str,
+    clamp_low: float = 0.5,
+    clamp_high: float = 1.8,
+) -> dict[str, Any]:
+    """실주문(buy_mult/sell_mult)과 별도로 프로필 밴드 Shadow 호가를 계산한다."""
+    safe_h = max(float(health), 1e-4)
+    clamped_buy = min(max(1.0 / safe_h, clamp_low), clamp_high)
+    clamped_sell = min(max(safe_h, clamp_low), clamp_high)
+
+    if band_mode == "asymmetric_clamped":
+        h_buy = clamped_buy
+        h_sell = clamped_sell
+        shadow_label = "symmetric_ref"
+        alt_buy_mult = buy_mult
+        alt_sell_mult = sell_mult
+    else:
+        h_buy = 1.0
+        h_sell = 1.0
+        shadow_label = "asym_clamped_ref"
+        alt_buy_mult = buy_mult * clamped_buy
+        alt_sell_mult = sell_mult * clamped_sell
+
+    raw_buy = e_price - alt_buy_mult * atr
+    raw_sell = e_price + alt_sell_mult * atr
+    return {
+        "band_mode": band_mode,
+        "shadow_label": shadow_label,
+        "h_buy_mult": round(h_buy, 4),
+        "h_sell_mult": round(h_sell, 4),
+        "shadow_buy_limit": round(raw_buy, 2) if e_price > 0 and raw_buy > 0 else 0.0,
+        "shadow_sell_limit": round(raw_sell, 2) if e_price > 0 else 0.0,
+        "ref_buy_mult": round(buy_mult, 4),
+        "ref_sell_mult": round(sell_mult, 4),
+    }
+
+
 def compute_order_levels(
     baseline: float,
     shares: float,
@@ -349,6 +441,7 @@ def compute_order_levels(
         "sell_qty": 0,
         "day_one_qty": 0,
         "income_if_sold": 0.0,
+        "shadow": {},
         "notes": [],
     }
 
@@ -362,6 +455,16 @@ def compute_order_levels(
 
     e_price = base / int_shares
     plan["e_price"] = round(e_price, 2)
+    plan["shadow"] = compute_shadow_band(
+        e_price=e_price,
+        atr=safe_atr,
+        buy_mult=buy_mult,
+        sell_mult=sell_mult,
+        health=health,
+        band_mode=parse_band_mode(cfg.get("band_mode"), str(cfg.get("ticker", ""))),
+        clamp_low=float(cfg.get("band_clamp_low", 0.5)),
+        clamp_high=float(cfg.get("band_clamp_high", 1.8)),
+    )
 
     raw_buy_limit = e_price - buy_mult * safe_atr
     if raw_buy_limit <= 0:
