@@ -354,6 +354,22 @@ def income_for_sale(proceeds: float, health: float) -> float:
     return proceeds * INCOME_RATE * health if health >= HEALTH_INCOME_MIN else 0.0
 
 
+def band_health_multipliers(
+    health: float,
+    band_mode: str,
+    clamp_low: float = 0.5,
+    clamp_high: float = 1.8,
+) -> tuple[float, float]:
+    """밴드 모드별 매수/매도 배율. asymmetric_clamped: clip(1/H), clip(H). symmetric: 1, 1."""
+    if band_mode == "asymmetric_clamped":
+        safe_h = max(float(health), 1e-4)
+        return (
+            min(max(1.0 / safe_h, clamp_low), clamp_high),
+            min(max(safe_h, clamp_low), clamp_high),
+        )
+    return 1.0, 1.0
+
+
 def compute_shadow_band(
     e_price: float,
     atr: float,
@@ -364,28 +380,23 @@ def compute_shadow_band(
     clamp_low: float = 0.5,
     clamp_high: float = 1.8,
 ) -> dict[str, Any]:
-    """실주문(buy_mult/sell_mult)과 별도로 프로필 밴드 Shadow 호가를 계산한다."""
-    safe_h = max(float(health), 1e-4)
-    clamped_buy = min(max(1.0 / safe_h, clamp_low), clamp_high)
-    clamped_sell = min(max(safe_h, clamp_low), clamp_high)
-
-    if band_mode == "asymmetric_clamped":
-        h_buy = clamped_buy
-        h_sell = clamped_sell
+    """실주문과 반대 모드의 프로필 밴드 Shadow 호가를 계산한다."""
+    mode = band_mode if band_mode in {"symmetric", "asymmetric_clamped"} else "symmetric"
+    if mode == "asymmetric_clamped":
+        shadow_mode = "symmetric"
         shadow_label = "symmetric_ref"
-        alt_buy_mult = buy_mult
-        alt_sell_mult = sell_mult
     else:
-        h_buy = 1.0
-        h_sell = 1.0
+        shadow_mode = "asymmetric_clamped"
         shadow_label = "asym_clamped_ref"
-        alt_buy_mult = buy_mult * clamped_buy
-        alt_sell_mult = sell_mult * clamped_sell
+    h_buy, h_sell = band_health_multipliers(health, shadow_mode, clamp_low, clamp_high)
+    alt_buy_mult = buy_mult * h_buy
+    alt_sell_mult = sell_mult * h_sell
 
     raw_buy = e_price - alt_buy_mult * atr
     raw_sell = e_price + alt_sell_mult * atr
     return {
-        "band_mode": band_mode,
+        "band_mode": mode,
+        "shadow_mode": shadow_mode,
         "shadow_label": shadow_label,
         "h_buy_mult": round(h_buy, 4),
         "h_sell_mult": round(h_sell, 4),
@@ -441,6 +452,9 @@ def compute_order_levels(
         "sell_qty": 0,
         "day_one_qty": 0,
         "income_if_sold": 0.0,
+        "band_mode": "",
+        "band_h_buy": 1.0,
+        "band_h_sell": 1.0,
         "shadow": {},
         "notes": [],
     }
@@ -455,18 +469,25 @@ def compute_order_levels(
 
     e_price = base / int_shares
     plan["e_price"] = round(e_price, 2)
+    band_mode = parse_band_mode(cfg.get("band_mode"), str(cfg.get("ticker", "")))
+    clamp_low = float(cfg.get("band_clamp_low", 0.5))
+    clamp_high = float(cfg.get("band_clamp_high", 1.8))
+    h_buy, h_sell = band_health_multipliers(health, band_mode, clamp_low, clamp_high)
+    plan["band_mode"] = band_mode
+    plan["band_h_buy"] = round(h_buy, 4)
+    plan["band_h_sell"] = round(h_sell, 4)
     plan["shadow"] = compute_shadow_band(
         e_price=e_price,
         atr=safe_atr,
         buy_mult=buy_mult,
         sell_mult=sell_mult,
         health=health,
-        band_mode=parse_band_mode(cfg.get("band_mode"), str(cfg.get("ticker", ""))),
-        clamp_low=float(cfg.get("band_clamp_low", 0.5)),
-        clamp_high=float(cfg.get("band_clamp_high", 1.8)),
+        band_mode=band_mode,
+        clamp_low=clamp_low,
+        clamp_high=clamp_high,
     )
 
-    raw_buy_limit = e_price - buy_mult * safe_atr
+    raw_buy_limit = e_price - buy_mult * h_buy * safe_atr
     if raw_buy_limit <= 0:
         plan["notes"].append("매수 지정가가 0 이하(E − ATR×배수 ≤ 0) — 오늘은 매수 주문 없음")
     else:
@@ -481,7 +502,7 @@ def compute_order_levels(
         if health <= 0:
             plan["notes"].append("건강도 0% — 매수 중단 (매도 대금으로 현금을 다시 채울 때까지)")
 
-    sell_limit = round(e_price + sell_mult * safe_atr, 2)
+    sell_limit = round(e_price + sell_mult * h_sell * safe_atr, 2)
     plan["sell_limit"] = sell_limit
     if sell_limit > 0:
         max_sellable = max(0, int_shares - 1) if keep_min_one else int_shares

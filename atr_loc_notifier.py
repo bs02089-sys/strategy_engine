@@ -96,7 +96,11 @@ def fetch_verified_ohlc(
         if df is not None and not df.empty:
             cleaned = df.copy()
             cleaned.index = pd.to_datetime(cleaned.index).tz_localize(None)
-            cleaned = cleaned.dropna(subset=["Close"])
+            required = [c for c in ("Open", "High", "Low", "Close") if c in cleaned.columns]
+            if required:
+                cleaned = cleaned.dropna(subset=required)
+            # 기대 거래일 이후 봉(장중 미확정 당일 봉 등)은 확정 봉이 아니므로 버린다
+            cleaned = cleaned[cleaned.index.date <= expected_date]
             if not cleaned.empty:
                 last_df = cleaned
                 last_date = cleaned.index[-1].date()

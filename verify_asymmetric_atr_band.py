@@ -3,16 +3,7 @@ import numpy as np
 import pandas as pd
 import yfinance as yf
 
-
-def calc_atr14(df: pd.DataFrame) -> pd.Series:
-    high = df["High"]
-    low = df["Low"]
-    prev_close = df["Close"].shift(1)
-    tr = pd.concat(
-        [high - low, (high - prev_close).abs(), (low - prev_close).abs()],
-        axis=1,
-    ).max(axis=1)
-    return tr.rolling(14).mean()
+from atr_core_rules import attach_wilder_atr, compute_health
 
 
 def load_price_df(ticker: str, start: str, end: str) -> pd.DataFrame:
@@ -25,7 +16,8 @@ def load_price_df(ticker: str, start: str, end: str) -> pd.DataFrame:
     )
     if isinstance(df.columns, pd.MultiIndex):
         df.columns = df.columns.get_level_values(0)
-    df["ATR14"] = calc_atr14(df)
+    df = df.dropna(subset=["Open", "High", "Low", "Close"])
+    df = attach_wilder_atr(df, 14).rename(columns={"ATR": "ATR14"})
     return df.dropna().copy()
 
 
@@ -42,8 +34,6 @@ def run_backtest(
     tax_rate: float = 0.22,
     clamp_low: float = 0.5,
     clamp_high: float = 1.8,
-    ocr_target_mode: str = "atr_ratio",
-    normal_atr_window: int = 252,
 ) -> tuple[dict, pd.DataFrame]:
     fee_rate = fee_bps / 10_000.0
     slip_rate = slippage_bps / 10_000.0
@@ -66,9 +56,6 @@ def run_backtest(
     buy_prices = []
     sell_prices = []
     min_health = 999.0
-
-    normal_atr_series = df["ATR14"].rolling(normal_atr_window, min_periods=20).median()
-    normal_atr_arr = normal_atr_series.to_numpy(dtype=float)
 
     equity_curve = []
     account_curve = []
@@ -102,21 +89,10 @@ def run_backtest(
         # 균형가 E = B / N (보유수량 0이면 현재 종가 사용)
         center = (basis / shares) if shares > 0 else close
 
-        # EB 방식의 ATR 연동 목표 현금(OCR target) 및 건강도 계산
-        normal_val = normal_atr_arr[i]
-        normal_atr = float(normal_val) if not np.isnan(normal_val) else atr
-        atr_ratio = atr / normal_atr if normal_atr > 0 else 1.0
-
-        if ocr_target_mode == "atr_ratio":
-            target_cash = base_target_cash * atr_ratio
-        elif ocr_target_mode == "fixed":
-            target_cash = base_target_cash
-        else:
-            raise ValueError(f"Unknown ocr_target_mode: {ocr_target_mode}")
-
-        health_raw = cash / target_cash if target_cash > 0 else 1.0
-        health_raw = max(health_raw, 1e-4)
-        min_health = min(min_health, health_raw)
+        # 실전과 동일한 건강도 H = min(1, C ÷ B) (B = basis)
+        health = compute_health(cash, basis)
+        health_raw = max(health, 1e-4)
+        min_health = min(min_health, health)
 
         base_band = atr * base_m
 
@@ -285,8 +261,6 @@ def evaluate_slice(
             tax_rate=args.tax_rate,
             clamp_low=args.clamp_low,
             clamp_high=args.clamp_high,
-            ocr_target_mode=args.ocr_mode,
-            normal_atr_window=args.normal_atr_window,
         )
         summary["구간"] = label
         summaries.append(summary)
@@ -337,8 +311,6 @@ def main():
     parser.add_argument("--tax-rate", type=float, default=0.22)
     parser.add_argument("--clamp-low", type=float, default=0.5)
     parser.add_argument("--clamp-high", type=float, default=1.8)
-    parser.add_argument("--ocr-mode", type=str, default="atr_ratio", choices=["fixed", "atr_ratio"])
-    parser.add_argument("--normal-atr-window", type=int, default=252)
     parser.add_argument("--shadow-out", type=str, default="shadow_compare.csv")
     parser.add_argument(
         "--walk-forward",
@@ -366,7 +338,7 @@ def main():
         print(
             f"\n[{ticker} | {args.start} ~ {args.end} | m={args.m} | "
             f"fee={args.fee_bps}bps | slip={args.slippage_bps}bps | tax={args.tax_rate*100:.0f}% | "
-            f"clamp={args.clamp_low}~{args.clamp_high} | ocr={args.ocr_mode}({args.normal_atr_window}d)]"
+            f"clamp={args.clamp_low}~{args.clamp_high} | Wilder ATR14 | H=C/B]"
         )
         print(res_df.to_string(index=False))
         oos_rows.append({"종목": ticker, **meta})
