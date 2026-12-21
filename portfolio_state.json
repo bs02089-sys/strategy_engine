@@ -1,32 +1,26 @@
 {
   "SOXL": {
     "baseline": 9968.49,
+    "total_invested": 9968.49,
     "shares": 209,
     "operating_cash": 12807.28,
-    "buy_atr_mult": 2.0,
-    "sell_atr_mult": 0.5,
-    "multiplier_m": 0.25,
-    "execution_mode": "loc",
-    "atr_period": 14,
-    "use_constant_baseline": false,
-    "keep_min_one_share": true,
-    "band_mode": "asymmetric_clamped",
-    "band_clamp_low": 0.5,
-    "band_clamp_high": 1.8
+    "strategy_config": {
+      "buy_atr_mult": 2.0,
+      "sell_atr_mult": 0.5,
+      "multiplier_m": 0.25,
+      "milestone_multiple": 2.0
+    }
   },
   "TQQQ": {
     "baseline": 9129.87,
+    "total_invested": 9129.87,
     "shares": 165,
     "operating_cash": 2681.64,
-    "buy_atr_mult": 1.5,
-    "sell_atr_mult": 1.5,
-    "multiplier_m": 0.25,
-    "execution_mode": "loc",
-    "atr_period": 14,
-    "use_constant_baseline": false,
-    "keep_min_one_share": true,
-    "band_mode": "symmetric",
-    "band_clamp_low": 0.5,
-    "band_clamp_high": 1.8
+    "strategy_config": {
+      "buy_atr_mult": 1.5,
+      "sell_atr_mult": 1.5,
+      "multiplier_m": 0.25,
+      "milestone_multiple": 2.0
+    }
   }
 }
