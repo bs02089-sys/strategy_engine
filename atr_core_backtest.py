@@ -1,9 +1,22 @@
+"""ATR14 LOC 백테스트·검증 통합 스크립트.
+
+1) 승수 조합 스윕                -> atr_mult_sweep_comparison.csv
+2) multiplier_m 0.25 vs 0.50 비교 -> atr_multiplier_m_comparison.csv
+3) 레짐별 조합 롤링 비교           -> atr_regime_rolling_comparison.csv
+4) 대칭 vs 비대칭 밴드 검증        -> atr_band_comparison.csv
+
+모든 백테스트가 실전 `compute_order_levels()` 규칙(LOC 종가 체결·수입·최소 1주 유지)을 쓴다.
+"""
+
 from __future__ import annotations
 
+import argparse
 from typing import Any
 
+import numpy as np
 import pandas as pd
 import vectorbt as vbt
+import yfinance as yf
 
 from atr_core_rules import (
     DEFAULT_ATR_PERIOD,
@@ -44,8 +57,36 @@ TICKER_CANDIDATES: dict[str, list[tuple[float, float]]] = {
     ],
 }
 
+# multiplier_m 비교
+MULTIPLIERS = [0.25, 0.50]
 
-def build_sim_cfg(ticker: str, buy_mult: float, sell_mult: float) -> dict[str, Any]:
+# 레짐 정의: ATR% 를 252일 중앙값으로 나눈 비율(전일 정보까지)로 3단계 구분
+VOL_LOOKBACK = 252
+VOL_LOW = 0.8
+VOL_HIGH = 1.2
+REGIME_PERIOD = "10y"
+ROLL_WINDOW = 504   # 약 2년
+ROLL_STEP = 126     # 약 6개월
+REGIME_LABELS = {"low": "저변동(상승)", "mid": "중간(조정)", "high": "고변동(하락)"}
+BEST_FIXED_PAIRS: dict[str, tuple[float, float]] = {
+    "SOXL": (2.00, 0.50),
+    "TQQQ": (1.50, 1.50),
+}
+
+# 밴드 검증 구간
+BAND_START = "2020-12-16"
+BAND_END = "2026-12-16"
+BAND_M = 0.25
+BAND_MODES = ["symmetric", "asymmetric_clamped"]
+
+
+def build_sim_cfg(
+    ticker: str,
+    buy_mult: float,
+    sell_mult: float,
+    multiplier_m: float = MULTIPLIER_M,
+    band_mode: str | None = None,
+) -> dict[str, Any]:
     prof = DEFAULT_BAND_PROFILES.get(ticker.upper())
     return {
         "ticker": ticker,
@@ -53,27 +94,37 @@ def build_sim_cfg(ticker: str, buy_mult: float, sell_mult: float) -> dict[str, A
         "atr_period": ATR_PERIOD,
         "buy_atr_mult": float(buy_mult),
         "sell_atr_mult": float(sell_mult),
-        "multiplier_m": float(MULTIPLIER_M),
+        "multiplier_m": float(multiplier_m),
         "use_constant_baseline": False,
         "baseline_target": 0.0,
         "keep_min_one_share": KEEP_MIN_ONE_SHARE,
         "fill_mode": "loc",
-        "band_mode": prof.mode if prof is not None else "symmetric",
+        "band_mode": band_mode if band_mode is not None else (prof.mode if prof is not None else "symmetric"),
         "band_clamp_low": prof.clamp_low if prof is not None else 0.5,
         "band_clamp_high": prof.clamp_high if prof is not None else 1.8,
     }
 
 
-def simulate_pair_orders(
+def simulate_orders(
     ticker: str,
     df: pd.DataFrame,
     buy_mult: float,
     sell_mult: float,
+    multiplier_m: float = MULTIPLIER_M,
+    allowed_regimes: set[str] | None = None,
+    regime_pairs: dict[str, tuple[float, float]] | None = None,
+    band_mode: str | None = None,
 ) -> tuple[pd.Series, pd.Series, dict[str, Any]]:
     b = float(INIT_B)
     n = int(INIT_N)
     c = float(INIT_C)
-    cfg = build_sim_cfg(ticker, buy_mult, sell_mult)
+    default_pair = (float(buy_mult), float(sell_mult))
+    cfg = build_sim_cfg(ticker, buy_mult, sell_mult, multiplier_m, band_mode)
+    if regime_pairs is not None:
+        cfg["lookback_period"] = REGIME_PERIOD
+    clamp_low = float(cfg["band_clamp_low"])
+    clamp_high = float(cfg["band_clamp_high"])
+    has_regime = "REGIME" in df.columns
 
     first_close = float(df["Close"].iloc[0])
     init_total_capital = round(c + (n * first_close), 2)
@@ -89,6 +140,10 @@ def simulate_pair_orders(
     sell_fills = 0
     sub_35_days = 0
     zero_health_days = 0
+    buy_clamp_low_days = 0
+    buy_clamp_high_days = 0
+    sell_clamp_low_days = 0
+    sell_clamp_high_days = 0
 
     for i in range(1, len(df)):
         idx = df.index[i]
@@ -98,6 +153,16 @@ def simulate_pair_orders(
 
         if prev_close <= 0 or prev_atr <= 0:
             continue
+
+        reg_raw = df["REGIME"].iloc[i] if has_regime else None
+        reg = reg_raw if isinstance(reg_raw, str) else None
+        if allowed_regimes is not None and reg not in allowed_regimes:
+            continue
+        cur_buy, cur_sell = default_pair
+        if regime_pairs is not None and reg in regime_pairs:
+            cur_buy, cur_sell = regime_pairs[reg]
+        cfg["buy_atr_mult"] = float(cur_buy)
+        cfg["sell_atr_mult"] = float(cur_sell)
 
         plan = compute_order_levels(
             baseline=b,
@@ -113,6 +178,16 @@ def simulate_pair_orders(
             sub_35_days += 1
         if health_val <= 0.0:
             zero_health_days += 1
+        h_buy = float(plan["band_h_buy"])
+        h_sell = float(plan["band_h_sell"])
+        if np.isclose(h_buy, clamp_low):
+            buy_clamp_low_days += 1
+        if np.isclose(h_buy, clamp_high):
+            buy_clamp_high_days += 1
+        if np.isclose(h_sell, clamp_low):
+            sell_clamp_low_days += 1
+        if np.isclose(h_sell, clamp_high):
+            sell_clamp_high_days += 1
 
         buy_qty = int(plan["buy_qty"])
         buy_limit = float(plan["buy_limit"])
@@ -133,7 +208,7 @@ def simulate_pair_orders(
         # LOC: 종가가 매도 지정가 이상일 때 종가로 체결
         elif sell_qty > 0 and sell_limit > 0 and day_close >= sell_limit:
             proceeds = round(sell_qty * day_close, 2)
-            income = round(float(income_for_sale(proceeds, float(plan["health"]))), 2)
+            income = round(float(income_for_sale(proceeds, health_val)), 2)
             retained = max(0.0, round(proceeds - income, 2))
             c = round(c + retained, 2)
             n = int(n - sell_qty)
@@ -155,8 +230,45 @@ def simulate_pair_orders(
             "final_c": round(c, 2),
             "final_n": n,
             "final_h_pct": final_h_pct,
+            "buy_clamp_low_days": buy_clamp_low_days,
+            "buy_clamp_high_days": buy_clamp_high_days,
+            "sell_clamp_low_days": sell_clamp_low_days,
+            "sell_clamp_high_days": sell_clamp_high_days,
         },
     )
+
+
+def _evaluate(
+    ticker: str,
+    df: pd.DataFrame,
+    buy_mult: float,
+    sell_mult: float,
+    multiplier_m: float = MULTIPLIER_M,
+    **kwargs: Any,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    sizes, prices, meta = simulate_orders(
+        ticker, df, buy_mult, sell_mult, multiplier_m, **kwargs
+    )
+    close = df["Close"]
+    pf = vbt.Portfolio.from_orders(
+        close=close,
+        size=sizes,
+        price=prices.fillna(close),
+        init_cash=meta["init_capital"],
+        fees=0.0,
+        freq="1D",
+    )
+    metrics = {
+        "총수익률(%)": round(float(pf.total_return()) * 100.0, 2),
+        "최대낙폭(%)": round(float(pf.max_drawdown()) * 100.0, 2),
+        "샤프비율": round(float(pf.sharpe_ratio()), 2),
+        "매수체결": meta["buy_fills"],
+        "매도체결": meta["sell_fills"],
+        "H<35%일수": meta["sub_35_days"],
+        "최종건강도(%)": meta["final_h_pct"],
+        "최종현금($)": meta["final_c"],
+    }
+    return metrics, meta
 
 
 def _compute_composite_score(row: pd.Series) -> float:
@@ -177,41 +289,19 @@ def select_top_pick(tbl: pd.DataFrame) -> tuple[int, pd.Series]:
     return best_idx, tbl.loc[best_idx]
 
 
+# ─────────────────────────────────────────────
+# 1) 승수 조합 스윕
+# ─────────────────────────────────────────────
+
 def run_ticker_sweep(ticker: str, pairs: list[tuple[float, float]]) -> tuple[pd.DataFrame, pd.Series]:
     raw_df = fetch_ohlc(ticker, PERIOD)
     df = attach_wilder_atr(raw_df, ATR_PERIOD)
-    close = df["Close"]
 
     rows: list[dict[str, Any]] = []
     for buy_m, sell_m in pairs:
         label = f"Buy={buy_m:.2f} / Sell={sell_m:.2f}"
-        sizes, prices, meta = simulate_pair_orders(ticker, df, buy_m, sell_m)
-        exec_price = prices.fillna(close)
-
-        pf = vbt.Portfolio.from_orders(
-            close=close,
-            size=sizes,
-            price=exec_price,
-            init_cash=meta["init_capital"],
-            fees=0.0,
-            freq="1D",
-        )
-
-        rows.append(
-            {
-                "탑픽": "",
-                "종목": ticker,
-                "조합": label,
-                "총수익률(%)": round(float(pf.total_return()) * 100.0, 2),
-                "최대낙폭(%)": round(float(pf.max_drawdown()) * 100.0, 2),
-                "샤프비율": round(float(pf.sharpe_ratio()), 2),
-                "매수체결": meta["buy_fills"],
-                "매도체결": meta["sell_fills"],
-                "H<35%일수": meta["sub_35_days"],
-                "최종건강도(%)": meta["final_h_pct"],
-                "최종현금($)": meta["final_c"],
-            }
-        )
+        metrics, _ = _evaluate(ticker, df, buy_m, sell_m)
+        rows.append({"탑픽": "", "종목": ticker, "조합": label, **metrics})
 
     tbl = pd.DataFrame(rows)
     best_idx, best_row = select_top_pick(tbl)
@@ -219,8 +309,7 @@ def run_ticker_sweep(ticker: str, pairs: list[tuple[float, float]]) -> tuple[pd.
     return tbl, best_row
 
 
-def main() -> None:
-    load_dotenv()
+def run_base_sweep() -> None:
     all_tables: list[pd.DataFrame] = []
     top_picks: list[pd.Series] = []
 
@@ -245,6 +334,294 @@ def main() -> None:
     combined = pd.concat(all_tables, ignore_index=True)
     combined.to_csv("atr_mult_sweep_comparison.csv", index=False, encoding="utf-8-sig")
     print("\n비교 결과가 'atr_mult_sweep_comparison.csv'로 저장되었습니다.")
+
+
+# ─────────────────────────────────────────────
+# 2) multiplier_m 비교
+# ─────────────────────────────────────────────
+
+def run_multiplier_sweep(
+    ticker: str,
+    pairs: list[tuple[float, float]],
+    m_vals: list[float],
+) -> pd.DataFrame:
+    df = attach_wilder_atr(fetch_ohlc(ticker, PERIOD), ATR_PERIOD)
+    rows: list[dict[str, Any]] = []
+
+    for m_val in m_vals:
+        for buy_m, sell_m in pairs:
+            metrics, _ = _evaluate(ticker, df, buy_m, sell_m, m_val)
+            rows.append(
+                {
+                    "종목": ticker,
+                    "M": m_val,
+                    "조합": f"Buy={buy_m:.2f} / Sell={sell_m:.2f}",
+                    **metrics,
+                }
+            )
+
+    tbl = pd.DataFrame(rows)
+    tbl["_score"] = tbl.apply(_compute_composite_score, axis=1)
+    return tbl
+
+
+def run_multiplier_m_comparison() -> None:
+    all_tables: list[pd.DataFrame] = []
+    for ticker, pairs in TICKER_CANDIDATES.items():
+        tbl = run_multiplier_sweep(ticker, pairs, MULTIPLIERS)
+        all_tables.append(tbl)
+        print(f"\n=== [{ticker}] multiplier_m 0.25 vs 0.50 ===")
+        print(tbl.drop(columns=["_score"]).to_string(index=False))
+        print("\n--- M 별 최고 점수 조합 ---")
+        for m_val in MULTIPLIERS:
+            sub = tbl[tbl["M"] == m_val]
+            best = sub.sort_values("_score", ascending=False).iloc[0]
+            score = float(best["_score"])
+            print(
+                f"[{ticker}] M={m_val:.2f} → {best['조합']} | "
+                f"수익률 {best['총수익률(%)']}% | MDD {best['최대낙폭(%)']}% | "
+                f"샤프 {best['샤프비율']} | 건강도 {best['최종건강도(%)']}% | "
+                f"점수 {score:.2f}"
+            )
+
+    combined = pd.concat(all_tables, ignore_index=True)
+    combined.to_csv("atr_multiplier_m_comparison.csv", index=False, encoding="utf-8-sig")
+    print("\n비교 결과가 'atr_multiplier_m_comparison.csv'로 저장되었습니다.")
+
+
+# ─────────────────────────────────────────────
+# 3) 레짐별 승수 조합 롤링 비교
+# ─────────────────────────────────────────────
+
+def attach_regime(df: pd.DataFrame) -> pd.DataFrame:
+    """ATR% / 252일 중앙값 비율(전일까지)로 당일 레짐을 붙인다."""
+    df = df.copy()
+    atr_pct = df["ATR"] / df["Close"]
+    med = atr_pct.rolling(VOL_LOOKBACK, min_periods=60).median()
+    ratio = (atr_pct / med).shift(1)
+
+    conditions = [
+        (ratio <= VOL_LOW).fillna(False).to_numpy(dtype=bool),
+        ((ratio > VOL_LOW) & (ratio < VOL_HIGH)).fillna(False).to_numpy(dtype=bool),
+        (ratio >= VOL_HIGH).fillna(False).to_numpy(dtype=bool),
+    ]
+    choices = ["low", "mid", "high"]
+    regime_vals = np.select(conditions, choices, default="")
+
+    df["ATR_RATIO"] = ratio
+    df["REGIME"] = pd.Series(
+        [val if val else None for val in regime_vals],
+        index=df.index,
+        dtype="object",
+    )
+    return df
+
+
+def _pick_best_pair_by_regime(
+    ticker: str,
+    df: pd.DataFrame,
+    pairs: list[tuple[float, float]],
+    multiplier_m: float,
+) -> dict[str, tuple[float, float]]:
+    """각 레짐에서만 거래했을 때 복합 점수가 가장 높은 조합을 고른다.
+
+    ponytail: 전체 구간(in-sample)에서 고른 낙관적 매핑이다 —
+    이 매핑이 롤링 구간에서도 이기지 못하면 레짐별 승수는 도입하지 않는다.
+    """
+    mapping: dict[str, tuple[float, float]] = {}
+    for regime in ("low", "mid", "high"):
+        best_pair = pairs[0]
+        best_score = float("-inf")
+        for buy_m, sell_m in pairs:
+            m, _ = _evaluate(
+                ticker, df, buy_m, sell_m, multiplier_m,
+                allowed_regimes={regime},
+            )
+            score = _compute_composite_score(pd.Series(m))
+            if score > best_score:
+                best_score = score
+                best_pair = (buy_m, sell_m)
+        mapping[regime] = best_pair
+        print(
+            f"[{ticker}] {REGIME_LABELS[regime]} 최적 조합: "
+            f"Buy={best_pair[0]:.2f} / Sell={best_pair[1]:.2f} (점수 {best_score:.2f})"
+        )
+    return mapping
+
+
+def run_regime_analysis(
+    ticker: str,
+    pairs: list[tuple[float, float]],
+    multiplier_m: float,
+) -> list[dict[str, Any]]:
+    raw = fetch_ohlc(ticker, REGIME_PERIOD)
+    df = attach_regime(attach_wilder_atr(raw, ATR_PERIOD))
+    fixed_pair = BEST_FIXED_PAIRS[ticker]
+    mapping = _pick_best_pair_by_regime(ticker, df, pairs, multiplier_m)
+
+    rows: list[dict[str, Any]] = []
+    start = 0
+    while start + ROLL_WINDOW <= len(df):
+        win = df.iloc[start : start + ROLL_WINDOW]
+        if win["REGIME"].dropna().empty:
+            start += ROLL_STEP
+            continue
+        b, s = fixed_pair
+        fixed_m, _ = _evaluate(win, ticker, b, s, multiplier_m, regime_pairs=None)
+        reg_m, _ = _evaluate(win, ticker, b, s, multiplier_m, regime_pairs=mapping)
+        rows.append(
+            {
+                "종목": ticker,
+                "구간시작": f"{win.index[0]:%Y-%m-%d}",
+                "구간끝": f"{win.index[-1]:%Y-%m-%d}",
+                "고정수익(%)": fixed_m["총수익률(%)"],
+                "레짐수익(%)": reg_m["총수익률(%)"],
+                "고정MDD(%)": fixed_m["최대낙폭(%)"],
+                "레짐MDD(%)": reg_m["최대낙폭(%)"],
+                "고정샤프": fixed_m["샤프비율"],
+                "레짐샤프": reg_m["샤프비율"],
+                "레짐우위": reg_m["총수익률(%)"] > fixed_m["총수익률(%)"],
+            }
+        )
+        start += ROLL_STEP
+
+    tbl = pd.DataFrame(rows)
+    print(f"\n=== [{ticker}] 레짐별 조합 vs 고정 조합 (롤링 {ROLL_WINDOW}봉) ===")
+    print(tbl.to_string(index=False))
+    n_win = len(tbl)
+    wins = int(tbl["레짐우위"].sum())
+    print(
+        f"[{ticker}] 레짐 우위 {wins}/{n_win} 구간 | "
+        f"평균수익 고정 {tbl['고정수익(%)'].mean():.2f}% vs 레짐 {tbl['레짐수익(%)'].mean():.2f}% | "
+        f"평균MDD 고정 {tbl['고정MDD(%)'].mean():.2f}% vs 레짐 {tbl['레짐MDD(%)'].mean():.2f}% | "
+        f"평균샤프 고정 {tbl['고정샤프'].mean():.2f} vs 레짐 {tbl['레짐샤프'].mean():.2f}"
+    )
+    return rows
+
+
+def run_regime_comparison() -> None:
+    print("\n" + "=" * 60)
+    print("레짐별 승수 조합 롤링 비교 (M=0.25)")
+    print("=" * 60)
+    regime_rows: list[dict[str, Any]] = []
+    for ticker, pairs in TICKER_CANDIDATES.items():
+        regime_rows.extend(run_regime_analysis(ticker, pairs, 0.25))
+    pd.DataFrame(regime_rows).to_csv(
+        "atr_regime_rolling_comparison.csv", index=False, encoding="utf-8-sig"
+    )
+    print("\n레짐 비교 결과가 'atr_regime_rolling_comparison.csv'로 저장되었습니다.")
+
+
+# ─────────────────────────────────────────────
+# 4) 대칭 vs 비대칭 밴드 검증
+# ─────────────────────────────────────────────
+
+def load_price_df(ticker: str, start: str, end: str) -> pd.DataFrame:
+    df = yf.download(
+        ticker,
+        start=start,
+        end=end,
+        progress=False,
+        auto_adjust=True,
+    )
+    if isinstance(df.columns, pd.MultiIndex):
+        df.columns = df.columns.get_level_values(0)
+    df = df.dropna(subset=["Open", "High", "Low", "Close"])
+    return attach_wilder_atr(df, ATR_PERIOD).dropna().copy()
+
+
+def run_band_verification(tickers: list[str], start: str, end: str) -> None:
+    rows: list[dict[str, Any]] = []
+    for ticker in tickers:
+        df = load_price_df(ticker, start, end)
+        if df.empty:
+            print(f"\n[{ticker}] 데이터 없음 -> 건너뜀")
+            continue
+        pair = BEST_FIXED_PAIRS.get(ticker, TICKER_CANDIDATES[ticker][0])
+        buy_m, sell_m = pair
+
+        slices = [("FULL", df)]
+        if len(df) >= 40:
+            mid = len(df) // 2
+            slices.extend([("H1", df.iloc[:mid]), ("H2", df.iloc[mid:])])
+
+        ticker_rows: list[dict[str, Any]] = []
+        for label, part in slices:
+            for mode in BAND_MODES:
+                metrics, meta = _evaluate(
+                    ticker, part, buy_m, sell_m, BAND_M, band_mode=mode
+                )
+                ticker_rows.append(
+                    {
+                        "구간": f"{ticker}:{label}",
+                        "모드": mode,
+                        "총수익률(%)": metrics["총수익률(%)"],
+                        "최대낙폭(%)": metrics["최대낙폭(%)"],
+                        "샤프비율": metrics["샤프비율"],
+                        "매수/매도": f"{metrics['매수체결']}/{metrics['매도체결']}",
+                        "매수클램프(L/H)": f"{meta['buy_clamp_low_days']}/{meta['buy_clamp_high_days']}",
+                        "매도클램프(L/H)": f"{meta['sell_clamp_low_days']}/{meta['sell_clamp_high_days']}",
+                    }
+                )
+        rows.extend(ticker_rows)
+
+    if not rows:
+        return
+    tbl = pd.DataFrame(rows)
+    print(
+        f"\n=== 대칭 vs 비대칭 밴드 검증 | {start} ~ {end} | "
+        f"M={BAND_M} | Wilder ATR14 | H=C/B | LOC 종가 체결 ==="
+    )
+    print(tbl.to_string(index=False))
+
+    # 같은 구간의 asymmetric_clamped - symmetric 차이 요약
+    diffs: list[dict[str, Any]] = []
+    for label in tbl["구간"].unique():
+        sub = tbl[tbl["구간"] == label]
+        sym = sub[sub["모드"] == "symmetric"].iloc[0]
+        asym = sub[sub["모드"] == "asymmetric_clamped"].iloc[0]
+        diffs.append(
+            {
+                "구간": label,
+                "수익률차(pt)": round(
+                    float(asym["총수익률(%)"] - sym["총수익률(%)"]), 2
+                ),
+                "MDD차(pt)": round(
+                    float(asym["최대낙폭(%)"] - sym["최대낙폭(%)"]), 2
+                ),
+                "샤프차": round(float(asym["샤프비율"] - sym["샤프비율"]), 2),
+            }
+        )
+    print("\n[비대칭(clamped) − 대칭 차이]")
+    print(pd.DataFrame(diffs).to_string(index=False))
+    tbl.to_csv("atr_band_comparison.csv", index=False, encoding="utf-8-sig")
+    print("\n밴드 검증 결과가 'atr_band_comparison.csv'로 저장되었습니다.")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="ATR14 LOC 백테스트·검증 통합")
+    parser.add_argument(
+        "--only",
+        choices=["all", "sweep", "m", "regime", "band"],
+        default="all",
+        help="실행할 섹션 (기본 all)",
+    )
+    parser.add_argument("--band-tickers", type=str, default="SOXL,TQQQ")
+    parser.add_argument("--band-start", type=str, default=BAND_START)
+    parser.add_argument("--band-end", type=str, default=BAND_END)
+    args = parser.parse_args()
+
+    load_dotenv()
+
+    if args.only in ("all", "sweep"):
+        run_base_sweep()
+    if args.only in ("all", "m"):
+        run_multiplier_m_comparison()
+    if args.only in ("all", "regime"):
+        run_regime_comparison()
+    if args.only in ("all", "band"):
+        tickers = [t.strip().upper() for t in args.band_tickers.split(",") if t.strip()]
+        run_band_verification(tickers, args.band_start, args.band_end)
 
 
 if __name__ == "__main__":

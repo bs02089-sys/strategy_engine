@@ -65,14 +65,17 @@
 ### 백테스트
 
 ```bash
-python3 atr_core_backtest.py            # 승수 조합 스윕 → atr_mult_sweep_comparison.csv
-python3 health_threshold_backtest.py    # 현금건강도 임계치 6년 검증
+python3 atr_core_backtest.py              # 전체: 스윕 · M 비교 · 레짐 롤링 · 밴드 검증
+python3 atr_core_backtest.py --only band  # 대칭 vs 비대칭 밴드 검증만
+python3 atr_core_backtest.py --only sweep # 승수 조합 스윕만 (m / regime 선택 가능)
+python3 health_threshold_backtest.py      # 현금건강도 임계치 6년 검증
 ```
 
 - 체결 판정은 LOC 규칙과 같습니다 — **종가 ≤ 매수 지정가 / 종가 ≥ 매도 지정가일 때 종가로 체결**.
-- 백테스트는 실전과 같은 종목별 기본 밴드(`DEFAULT_BAND_PROFILES`: SOXL 비대칭 · TQQQ 대칭)를 명시해 씁니다.
+- 모든 백테스트가 실전 `compute_order_levels()` 규칙(수입·최소 1주 유지·고정 기준선 B)을 씁니다.
+- 생성 파일: `atr_mult_sweep_comparison.csv` · `atr_multiplier_m_comparison.csv` ·
+  `atr_regime_rolling_comparison.csv` · `atr_band_comparison.csv`.
 - 승수 스윕은 `vectorbt`를 씁니다(현재 `requirements.txt` 고정 목록에는 없음).
-- `verify_asymmetric_atr_band.py`는 밴드 모양 비교 전용이며 체결·인출 규칙이 실전과 다릅니다.
 
 ---
 

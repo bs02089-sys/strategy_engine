@@ -54,7 +54,10 @@ Not lazy about: input validation at trust boundaries, error handling that preven
   (`atr_core_backtest.py` · `health_threshold_backtest.py`)도 장중 터치가 아니라 종가 기준입니다.
   주문 채널 = LS증권 LOC(장마감 지정가). 봇은 주문을 넣지 않습니다(알림·가격만 제공).
   알림 워크플로우 = `atr_loc_notifier.yml` (평일 00:00 UTC = 09:00 KST, 수동 `--dry-run` 지원).
-  백테스트 = `atr_core_backtest.py` (승수 조합 스윕, `atr_mult_sweep_comparison.csv` 생성),
+  백테스트 = `atr_core_backtest.py` 통합 스크립트 (`--only sweep` 승수 조합 스윕 ·
+  `--only m` multiplier_m 비교 · `--only regime` 레짐 롤링 · `--only band` 대칭/비대칭 밴드 검증,
+  각각 `atr_mult_sweep_comparison.csv` · `atr_multiplier_m_comparison.csv` ·
+  `atr_regime_rolling_comparison.csv` · `atr_band_comparison.csv` 생성),
   `health_threshold_backtest.py` (현금건강도 임계치 6년 검증).
 - **약세 조기경보**: `bear_market_signals.py` (리포트 `signal_report.json` · CAPE 캐시 `cape_cache.json` ·
   WF `bear_market_signals.yml`(리포트와 함께 `cape_cache.json` 도 커밋 — 러너가 일회성이라 커밋해야
