@@ -210,11 +210,12 @@ def _format_single_item(item: dict[str, Any], generated_str: str) -> str:
         lines.append(f"  * 참고: {note}")
 
     if bool(plan.get("milestone_triggered", False)):
+        position_value = float(plan.get("position_value", shares * close_px))
         milestone_threshold = float(plan.get("milestone_threshold", 0.0))
         milestone_mult = float(cfg.get("milestone_multiple", 2.0))
         lines.append(
-            f"  * [{milestone_mult:g}배 인출 신호] 기준선(${baseline:,.2f})이"
-            f" 목표(${milestone_threshold:,.2f}) 도달 — 현금 인출 검토"
+            f"  * [{milestone_mult:g}배 인출 신호] 주식 평가액(${position_value:,.2f})이"
+            f" 기준선 {milestone_mult:g}배(${milestone_threshold:,.2f}) 도달 — 현금 인출 검토"
         )
 
     return "\n".join(lines)
