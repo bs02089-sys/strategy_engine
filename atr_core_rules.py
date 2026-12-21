@@ -28,11 +28,11 @@ ENV_FILE_PATH = Path(".env")
 DEFAULT_ATR_PERIOD = 14
 
 # 전략 카드 규칙
-HEALTH_FULL_BUY = 0.35          # Buy factor BM = min(1, H ÷ 35%)
-HEALTH_INCOME_MIN = 0.50        # 건강도 50% 미만이면 수입(income) 없음
-INCOME_RATE = 0.50              # income = 매도대금 × 50% × H
+HEALTH_FULL_BUY = 0.35              # Buy factor BM = min(1, H ÷ 35%)
+HEALTH_INCOME_MIN = 0.50            # 건강도 50% 미만이면 수입(income) 없음
+INCOME_RATE = 0.50                  # income = 매도대금 × 50% × H
 DEFAULT_SWEEP_EXCESS_RATIO = 0.50   # 운영현금이 기준선 대비 +50% 초과 시 스윕 후보
-DEFAULT_MILESTONE_MULTIPLE = 2.0    # 총자산이 초기 기준선 대비 2.0배 도달 시 마일스톤
+DEFAULT_MILESTONE_MULTIPLE = 2.0    # 총자산이 기준선 대비 2.0배 도달 시 마일스톤
 
 FILL_LABELS = {"loc": "LOC", "limit": "지정가"}
 
@@ -160,10 +160,6 @@ def _parse_ticker_entry(
         )
 
     baseline = float(_require_key(raw, "baseline", ticker))
-    initial_baseline = float(params.get("initial_baseline", baseline))
-    if initial_baseline <= 0:
-        raise ValueError(f"[{ticker}] initial_baseline 은 0보다 커야 합니다: {initial_baseline}")
-
     sweep_ratio = float(params.get("sweep_excess_ratio", DEFAULT_SWEEP_EXCESS_RATIO))
     milestone_mult = float(params.get("milestone_multiple", DEFAULT_MILESTONE_MULTIPLE))
     if sweep_ratio < 0 or milestone_mult <= 0:
@@ -174,7 +170,6 @@ def _parse_ticker_entry(
     state: dict[str, Any] = {
         "ticker": ticker,
         "baseline": baseline,
-        "initial_baseline": initial_baseline,
         "shares": int(float(_require_key(raw, "shares", ticker))),
         "operating_cash": float(_require_key(raw, "operating_cash", ticker)),
     }
@@ -196,7 +191,6 @@ def _parse_ticker_entry(
         "band_mode": parse_band_mode(params.get("band_mode"), ticker),
         "band_clamp_low": clamp_low,
         "band_clamp_high": clamp_high,
-        "initial_baseline": initial_baseline,
         "sweep_excess_ratio": sweep_ratio,
         "milestone_multiple": milestone_mult,
     }
@@ -400,8 +394,9 @@ def compute_order_levels(
     safe_atr = max(0.0, float(ref_atr))
     safe_cash = max(0.0, float(cash))
     int_shares = int(math.floor(shares))
+    anchor_baseline = float(baseline)
 
-    base = effective_baseline(baseline, cfg)
+    base = effective_baseline(anchor_baseline, cfg)
     atr_pct = (safe_atr / safe_close) if safe_close > 0 else 0.0
     tx_size = round(base * atr_pct * mult_m, 2)
     health = compute_health(safe_cash, base)
@@ -410,21 +405,19 @@ def compute_order_levels(
 
     sweep_ratio = float(cfg.get("sweep_excess_ratio", DEFAULT_SWEEP_EXCESS_RATIO))
     milestone_mult = float(cfg.get("milestone_multiple", DEFAULT_MILESTONE_MULTIPLE))
-    initial_base = float(cfg.get("initial_baseline", baseline))
 
     sweep_threshold = round(base * (1.0 + sweep_ratio), 2)
     sweep_excess = round(max(0.0, safe_cash - sweep_threshold), 2)
     sweep_triggered = base > 0 and safe_cash >= sweep_threshold
 
     total_equity = round(int_shares * safe_close + safe_cash, 2)
-    milestone_threshold = round(initial_base * milestone_mult, 2)
-    milestone_triggered = initial_base > 0 and total_equity >= milestone_threshold
+    milestone_threshold = round(anchor_baseline * milestone_mult, 2)
+    milestone_triggered = anchor_baseline > 0 and total_equity >= milestone_threshold
 
     plan: dict[str, Any] = {
         "ticker": cfg.get("ticker", ""),
-        "state_baseline": round(float(baseline), 2),
+        "state_baseline": round(anchor_baseline, 2),
         "effective_baseline": round(base, 2),
-        "initial_baseline": round(initial_base, 2),
         "atr_pct": atr_pct,
         "health": health,
         "buy_factor": bm,
@@ -514,18 +507,13 @@ def compute_portfolio_plans(
     results: list[dict[str, Any]] = []
     for entry in entries:
         mdata = market_map[entry.ticker]
-        cfg_with_init = dict(entry.cfg)
-        cfg_with_init.setdefault(
-            "initial_baseline",
-            entry.state.get("initial_baseline", entry.state["baseline"]),
-        )
         plan = compute_order_levels(
             baseline=entry.state["baseline"],
             shares=entry.state["shares"],
             cash=entry.state["operating_cash"],
             ref_close=float(mdata["close"]),
             ref_atr=float(mdata["atr"]),
-            cfg=cfg_with_init,
+            cfg=entry.cfg,
         )
         results.append(
             {
