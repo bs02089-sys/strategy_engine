@@ -31,7 +31,6 @@ DEFAULT_ATR_PERIOD = 14
 HEALTH_FULL_BUY = 0.35              # Buy factor BM = min(1, H ÷ 35%)
 HEALTH_INCOME_MIN = 0.50            # 건강도 50% 미만이면 수입(income) 없음
 INCOME_RATE = 0.50                  # income = 매도대금 × 50% × H
-DEFAULT_SWEEP_EXCESS_RATIO = 0.50   # 운영현금이 기준선 대비 +50% 초과 시 스윕 후보
 DEFAULT_MILESTONE_MULTIPLE = 2.0    # 총자산이 기준선 대비 2.0배 도달 시 마일스톤
 
 FILL_LABELS = {"loc": "LOC", "limit": "지정가"}
@@ -160,11 +159,10 @@ def _parse_ticker_entry(
         )
 
     baseline = float(_require_key(raw, "baseline", ticker))
-    sweep_ratio = float(params.get("sweep_excess_ratio", DEFAULT_SWEEP_EXCESS_RATIO))
     milestone_mult = float(params.get("milestone_multiple", DEFAULT_MILESTONE_MULTIPLE))
-    if sweep_ratio < 0 or milestone_mult <= 0:
+    if milestone_mult <= 0:
         raise ValueError(
-            f"[{ticker}] sweep/milestone 설정이 유효하지 않습니다: {sweep_ratio}, {milestone_mult}"
+            f"[{ticker}] milestone 설정이 유효하지 않습니다: {milestone_mult}"
         )
 
     state: dict[str, Any] = {
@@ -191,7 +189,6 @@ def _parse_ticker_entry(
         "band_mode": parse_band_mode(params.get("band_mode"), ticker),
         "band_clamp_low": clamp_low,
         "band_clamp_high": clamp_high,
-        "sweep_excess_ratio": sweep_ratio,
         "milestone_multiple": milestone_mult,
     }
     cfg["baseline_mode"] = "constant" if cfg["use_constant_baseline"] else "card"
@@ -384,7 +381,7 @@ def compute_order_levels(
     ref_atr: float,
     cfg: dict[str, Any],
 ) -> dict[str, Any]:
-    """단일 종목의 오늘 지정가·정수 수량 계획 및 수익 확정 트리거를 계산한다."""
+    """단일 종목의 오늘 지정가·정수 수량 계획 및 2배 마일스톤 트리거를 계산한다."""
     buy_mult = float(cfg["buy_atr_mult"])
     sell_mult = float(cfg["sell_atr_mult"])
     mult_m = float(cfg["multiplier_m"])
@@ -403,13 +400,7 @@ def compute_order_levels(
     bm = buy_factor(health, float(cfg.get("health_full_buy", HEALTH_FULL_BUY)))
     buy_budget = round(tx_size * bm, 2)
 
-    sweep_ratio = float(cfg.get("sweep_excess_ratio", DEFAULT_SWEEP_EXCESS_RATIO))
     milestone_mult = float(cfg.get("milestone_multiple", DEFAULT_MILESTONE_MULTIPLE))
-
-    sweep_threshold = round(base * (1.0 + sweep_ratio), 2)
-    sweep_excess = round(max(0.0, safe_cash - sweep_threshold), 2)
-    sweep_triggered = base > 0 and safe_cash >= sweep_threshold
-
     total_equity = round(int_shares * safe_close + safe_cash, 2)
     milestone_threshold = round(anchor_baseline * milestone_mult, 2)
     milestone_triggered = anchor_baseline > 0 and total_equity >= milestone_threshold
@@ -437,9 +428,6 @@ def compute_order_levels(
         "band_h_buy": 1.0,
         "band_h_sell": 1.0,
         "total_equity": total_equity,
-        "sweep_threshold": sweep_threshold,
-        "sweep_excess": sweep_excess,
-        "sweep_triggered": sweep_triggered,
         "milestone_threshold": milestone_threshold,
         "milestone_triggered": milestone_triggered,
         "notes": [],
