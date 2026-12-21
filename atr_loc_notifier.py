@@ -226,8 +226,8 @@ def _format_single_item(item: dict[str, Any], generated_str: str) -> str:
 
     if milestone_triggered:
         lines.append(
-            f"  * [{milestone_mult:g}배 목표 달성] 총자산(${total_equity:,.2f})이"
-            f" 목표(${milestone_threshold:,.2f}) 도달 — 원금 분리/수익 확정 요망"
+            f"  * [{milestone_mult:g}배 인출 신호] 평가자산(${total_equity:,.2f})이"
+            f" 총 투자금 {milestone_mult:g}배(${milestone_threshold:,.2f}) 도달 — 현금 인출 검토"
         )
 
     return "\n".join(lines)
