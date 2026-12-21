@@ -196,12 +196,7 @@ def _parse_ticker_entry(
 
 
 def load_portfolio_entries(path: Path = STATE_FILE_PATH) -> list[TickerEntry]:
-    """다중 종목 포트폴리오 JSON을 로드한다.
-
-    지원 형식:
-    1) 다중 종목 형식: {"SOXL": {...}, "TQQQ": {...}}
-    2) 단일 종목 형식: {"baseline": ..., "shares": ..., "operating_cash": ..., "strategy_config": {...}}
-    """
+    """다중 종목 포트폴리오 JSON을 로드한다."""
     if not path.exists():
         raise FileNotFoundError(f"설정 파일이 없습니다: {path}")
 
@@ -283,7 +278,6 @@ def fetch_ohlc(ticker: str, period: str) -> pd.DataFrame:
     df = df.sort_index()
     df = df[~df.index.duplicated(keep="last")]
 
-    # 미국 정규장 마감(16:15 ET) 이전 미확정 당일 일봉 제외 안전장치
     now_et = datetime.now(ZoneInfo("America/New_York"))
     if not df.empty and df.index[-1].date() == now_et.date():
         if now_et.hour < 16 or (now_et.hour == 16 and now_et.minute < 15):
@@ -363,7 +357,7 @@ def band_health_multipliers(
     clamp_low: float = 0.5,
     clamp_high: float = 1.8,
 ) -> tuple[float, float]:
-    """밴드 모드별 매수/매도 배율. asymmetric_clamped: clip(1/H), clip(H). symmetric: 1, 1."""
+    """밴드 모드별 매수/매도 배율."""
     if band_mode == "asymmetric_clamped":
         safe_h = max(float(health), 1e-4)
         return (
@@ -380,10 +374,8 @@ def compute_order_levels(
     ref_close: float,
     ref_atr: float,
     cfg: dict[str, Any],
-    total_invested: float | None = None,
 ) -> dict[str, Any]:
     """단일 종목의 오늘 지정가·정수 수량 계획 및 인출 신호를 계산한다."""
-    del total_invested  # 기준선(baseline) 비교 규칙 유지
     buy_mult = float(cfg["buy_atr_mult"])
     sell_mult = float(cfg["sell_atr_mult"])
     mult_m = float(cfg["multiplier_m"])
