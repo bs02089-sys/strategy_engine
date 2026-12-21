@@ -4,6 +4,7 @@
 2) multiplier_m 0.25 vs 0.50 비교 -> atr_multiplier_m_comparison.csv
 3) 레짐별 조합 롤링 비교           -> atr_regime_rolling_comparison.csv
 4) 대칭 vs 비대칭 밴드 검증        -> atr_band_comparison.csv
+5) 인출 신호(마일스톤 vs 고점 되돌림) -> atr_withdraw_comparison.csv
 
 모든 백테스트가 실전 `compute_order_levels()` 규칙(LOC 종가 체결·수입·최소 1주 유지)을 쓴다.
 """
@@ -26,6 +27,7 @@ from atr_core_rules import (
     fetch_ohlc,
     income_for_sale,
     load_dotenv,
+    rolling_high_series,
 )
 
 PERIOD = "2y"
@@ -79,6 +81,10 @@ BAND_END = "2026-12-16"
 BAND_M = 0.25
 BAND_MODES = ["symmetric", "asymmetric_clamped"]
 
+# 인출 신호 비교 구간
+WITHDRAW_PERIOD = "10y"
+WITHDRAW_DD_OPTIONS = [0.03, 0.05, 0.10]
+
 
 def build_sim_cfg(
     ticker: str,
@@ -102,6 +108,9 @@ def build_sim_cfg(
         "band_mode": band_mode if band_mode is not None else (prof.mode if prof is not None else "symmetric"),
         "band_clamp_low": prof.clamp_low if prof is not None else 0.5,
         "band_clamp_high": prof.clamp_high if prof is not None else 1.8,
+        "milestone_multiple": 2.0,
+        "high_withdraw_drawdown_pct": 0.0,
+        "high_lookback_days": 252,
     }
 
 
@@ -123,6 +132,8 @@ def simulate_orders(
     allowed_regimes: set[str] | None = None,
     regime_pairs: dict[str, tuple[float, float]] | None = None,
     band_mode: str | None = None,
+    withdraw_mode: str = "none",
+    high_drawdown_pct: float = 0.05,
 ) -> tuple[pd.Series, pd.Series, dict[str, Any]]:
     b = float(INIT_B)
     n = int(INIT_N)
@@ -131,12 +142,19 @@ def simulate_orders(
     cfg = build_sim_cfg(ticker, buy_mult, sell_mult, multiplier_m, band_mode)
     if regime_pairs is not None:
         cfg["lookback_period"] = REGIME_PERIOD
+    if withdraw_mode in ("high", "both"):
+        cfg["high_withdraw_drawdown_pct"] = float(high_drawdown_pct)
+    if withdraw_mode not in ("milestone", "both"):
+        cfg["milestone_multiple"] = 1e9  # milestone 신호 비활성
+    high_lookback = int(cfg.get("high_lookback_days", 252))
     clamp_low = float(cfg["band_clamp_low"])
     clamp_high = float(cfg["band_clamp_high"])
     has_regime = "REGIME" in df.columns
 
     first_close = float(df["Close"].iloc[0])
     init_total_capital = round(c + (n * first_close), 2)
+    close_vals = df["Close"].astype(float).tolist()
+    high_vals = rolling_high_series(df["Close"].astype(float), high_lookback).tolist()
 
     order_sizes = pd.Series(0.0, index=df.index, dtype=float)
     order_prices = pd.Series(float("nan"), index=df.index, dtype=float)
@@ -147,6 +165,8 @@ def simulate_orders(
 
     buy_fills = 0
     sell_fills = 0
+    withdraw_fills = 0
+    withdraw_income = 0.0
     sub_35_days = 0
     zero_health_days = 0
     total_withdrawn = 0.0
@@ -190,6 +210,9 @@ def simulate_orders(
             ref_close=prev_close,
             ref_atr=prev_atr,
             cfg=cfg,
+            rolling_high=float(high_vals[i - 1]) if i >= 1 else None,
+            prev_rolling_high=float(high_vals[i - 2]) if i >= 2 else None,
+            prev_close=float(close_vals[i - 2]) if i >= 2 else None,
         )
 
         health_val = float(plan["health"])
@@ -236,6 +259,26 @@ def simulate_orders(
             order_prices.loc[idx] = day_close
             sell_fills += 1
 
+        # 인출 신호(마일스톤 OR 고점 되돌림): 보통 매도 수량만큼 종가에 팔아 수입만 인출
+        if (
+            withdraw_mode != "none"
+            and bool(plan.get("withdraw_triggered", False))
+            and float(order_sizes.loc[idx]) >= 0
+        ):
+            max_sellable = max(0, n - 1) if KEEP_MIN_ONE_SHARE else n
+            w_qty = min(max_sellable, int(plan["sell_qty"]))
+            if w_qty > 0 and day_close > 0:
+                proceeds = round(w_qty * day_close, 2)
+                income = round(float(income_for_sale(proceeds, health_val)), 2)
+                retained = max(0.0, round(proceeds - income, 2))
+                c = round(c + retained, 2)
+                total_withdrawn += income
+                withdraw_income += income
+                n = int(n - w_qty)
+                order_sizes.loc[idx] = float(order_sizes.loc[idx]) - float(w_qty)
+                order_prices.loc[idx] = day_close
+                withdraw_fills += 1
+
         account_curve.append(round(c + n * day_close, 2))
         stock_curve.append(round(n * day_close, 2))
         total_curve.append(round(c + n * day_close + total_withdrawn, 2))
@@ -259,6 +302,9 @@ def simulate_orders(
             "sell_clamp_low_days": sell_clamp_low_days,
             "sell_clamp_high_days": sell_clamp_high_days,
             "total_withdrawn": round(total_withdrawn, 2),
+            "withdraw_fills": withdraw_fills,
+            "withdraw_income": round(withdraw_income, 2),
+            "total_return_pct": round((total_curve[-1] / init_total_capital - 1.0) * 100.0, 2) if init_total_capital > 0 else 0.0,
             "account_mdd_pct": _mdd_pct(account_curve),
             "stock_mdd_pct": _mdd_pct(stock_curve),
             "total_mdd_pct": _mdd_pct(total_curve),
@@ -634,11 +680,57 @@ def run_band_verification(tickers: list[str], start: str, end: str) -> None:
     print("\n밴드 검증 결과가 'atr_band_comparison.csv'로 저장되었습니다.")
 
 
+def run_withdraw_comparison(tickers: list[str], period: str = WITHDRAW_PERIOD) -> None:
+    """인출 신호 비교: 없음 / 마일스톤만 / 고점 되돌림만 / 마일스톤 OR 고점."""
+    rows: list[dict[str, Any]] = []
+    for ticker in tickers:
+        df = attach_wilder_atr(fetch_ohlc(ticker, period), ATR_PERIOD)
+        buy_m, sell_m = BEST_FIXED_PAIRS.get(ticker, TICKER_CANDIDATES[ticker][0])
+        configs: list[tuple[str, str, float]] = [
+            ("신호 없음", "none", 0.0),
+            ("마일스톤만", "milestone", 0.0),
+        ]
+        for dd in WITHDRAW_DD_OPTIONS:
+            configs.append((f"고점되돌림만 d={dd * 100:.0f}%", "high", dd))
+            configs.append((f"마일스톤 OR 고점 d={dd * 100:.0f}%", "both", dd))
+        for label, mode, dd in configs:
+            metrics, meta = _evaluate(
+                ticker, df, buy_m, sell_m, BAND_M,
+                withdraw_mode=mode, high_drawdown_pct=dd,
+            )
+            rows.append(
+                {
+                    "종목": ticker,
+                    "조건": label,
+                    "인출포함수익률(%)": meta["total_return_pct"],
+                    "총수익률(%)": metrics["총수익률(%)"],
+                    "계좌MDD(%)": meta["account_mdd_pct"],
+                    "총자산MDD(%)": meta["total_mdd_pct"],
+                    "샤프비율": metrics["샤프비율"],
+                    "매수/매도": f"{metrics['매수체결']}/{metrics['매도체결']}",
+                    "인출체결": meta["withdraw_fills"],
+                    "인출수입($)": meta["withdraw_income"],
+                    "최종건강도(%)": metrics["최종건강도(%)"],
+                }
+            )
+
+    if not rows:
+        return
+    tbl = pd.DataFrame(rows)
+    print(
+        f"\n=== 인출 신호 비교 | {period} | M={BAND_M} | "
+        f"인출 = 매도수량만큼 종가 매도 후 수입 인출 ==="
+    )
+    print(tbl.to_string(index=False))
+    tbl.to_csv("atr_withdraw_comparison.csv", index=False, encoding="utf-8-sig")
+    print("\n인출 신호 비교 결과가 'atr_withdraw_comparison.csv'로 저장되었습니다.")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="ATR14 LOC 백테스트·검증 통합")
     parser.add_argument(
         "--only",
-        choices=["all", "sweep", "m", "regime", "band"],
+        choices=["all", "sweep", "m", "regime", "band", "withdraw"],
         default="all",
         help="실행할 섹션 (기본 all)",
     )
@@ -658,6 +750,9 @@ def main() -> None:
     if args.only in ("all", "band"):
         tickers = [t.strip().upper() for t in args.band_tickers.split(",") if t.strip()]
         run_band_verification(tickers, args.band_start, args.band_end)
+    if args.only in ("all", "withdraw"):
+        tickers = [t.strip().upper() for t in args.band_tickers.split(",") if t.strip()]
+        run_withdraw_comparison(tickers, WITHDRAW_PERIOD)
 
 
 if __name__ == "__main__":
