@@ -34,6 +34,7 @@ from atr_core_rules import (
 ET_TZ = ZoneInfo("America/New_York")
 KST_TZ = ZoneInfo("Asia/Seoul")
 DEFAULT_DISCORD_TIMEOUT = 15.0
+DISCORD_CONTENT_LIMIT = 2000
 _NYSE_CALENDAR = mcal.get_calendar("NYSE")
 
 
@@ -81,6 +82,7 @@ def fetch_verified_ohlc(
     """기대 최신 거래일 반영 여부를 확인하며 OHLC를 조회한다."""
     expected_date = expected_latest_trading_date(now_kst)
     last_df: pd.DataFrame | None = None
+    last_df_date: date | None = None
 
     for attempt in range(max_retries):
         df = download_daily_raw(ticker, period)
@@ -92,10 +94,18 @@ def fetch_verified_ohlc(
                 cleaned = cleaned.dropna(subset=required)
             cleaned = cleaned[cleaned.index.date <= expected_date]
             if not cleaned.empty:
-                last_df = cleaned
-                last_date = cleaned.index[-1].date()
-                if last_date >= expected_date:
-                    return cleaned, last_date, False, None
+                cand_date = cleaned.index[-1].date()
+                # 재시도마다 더 나은 결과만 남긴다 (최신 날짜 우선, 같으면 행 수가 많은 쪽)
+                if (
+                    last_df is None
+                    or last_df_date is None
+                    or cand_date > last_df_date
+                    or (cand_date == last_df_date and len(cleaned) >= len(last_df))
+                ):
+                    last_df = cleaned
+                    last_df_date = cand_date
+                if cand_date >= expected_date:
+                    return cleaned, cand_date, False, None
 
         if attempt < max_retries - 1:
             pytime.sleep(retry_delay_sec * (attempt + 1))
@@ -159,7 +169,11 @@ def _format_single_item(item: dict[str, Any], generated_str: str) -> str:
     buy_mult = float(cfg.get("buy_atr_mult", 0.0))
     sell_mult = float(cfg.get("sell_atr_mult", 0.0))
     m_val = float(cfg.get("multiplier_m", 0.25))
+    atr_period = int(cfg.get("atr_period", 14))
     fill_label = FILL_LABELS.get(str(cfg.get("fill_mode", "loc")).lower(), "LOC")
+    band_mode = str(plan.get("band_mode") or cfg.get("band_mode") or "symmetric")
+    band_h_buy = float(plan.get("band_h_buy", 1.0))
+    band_h_sell = float(plan.get("band_h_sell", 1.0))
 
     close_date = str(item.get("date", ""))
     close_px = float(item.get("close", 0.0))
@@ -184,9 +198,10 @@ def _format_single_item(item: dict[str, Any], generated_str: str) -> str:
     total_budget = float(plan.get("total_budget", 0.0))
 
     lines = [
-        f"[{ticker} ATR14 {fill_label} 주문 계획] ({generated_str})",
+        f"[{ticker} ATR{atr_period} {fill_label} 주문 계획] ({generated_str})",
         f"- 적용 승수: Buy {buy_mult:.2f}x / Sell {sell_mult:.2f}x (M={m_val:.2f})",
-        f"- 전일 종가({close_date}): ${close_px:,.2f} | ATR14: ${atr_val:,.2f} ({atr_pct:.2f}%)",
+        f"- 밴드: {band_mode} | 매수 배율×{band_h_buy:.2f} / 매도 배율×{band_h_sell:.2f}",
+        f"- 전일 종가({close_date}): ${close_px:,.2f} | ATR{atr_period}: ${atr_val:,.2f} ({atr_pct:.2f}%)",
         f"- 보유수량(N): {shares:,}주 | 운영현금(C): ${cash:,.2f}",
         f"- 기준선(B): ${baseline:,.2f} | 균형가(E): ${eq_price:,.2f}",
         f"- 현금건강도(H): {health_pct:.1f}% | 매수비율(BM): {bm_pct:.1f}%",
@@ -221,13 +236,32 @@ def _format_single_item(item: dict[str, Any], generated_str: str) -> str:
     return "\n".join(lines)
 
 
+def _split_block(block: str, limit: int = DISCORD_CONTENT_LIMIT) -> list[str]:
+    """단일 블록이 길이 제한을 넘으면 줄 단위로 나눈다."""
+    if len(block) <= limit:
+        return [block]
+    parts: list[str] = []
+    current = ""
+    for line in block.split("\n"):
+        candidate = f"{current}\n{line}" if current else line
+        if len(candidate) > limit and current:
+            parts.append(current)
+            current = line
+        else:
+            current = candidate
+    if current:
+        parts.append(current)
+    return parts
+
+
 def format_discord_messages(
     items: list[dict[str, Any]],
     summary_stats: dict[str, float],
     market_map: dict[str, dict[str, Any]],
     generated_at_kst: datetime,
+    limit: int = DISCORD_CONTENT_LIMIT,
 ) -> list[str]:
-    """종목별 주문 계획과 통합예산 메시지를 생성한다."""
+    """종목별 주문 계획과 통합예산 메시지를 생성한다 (Discord 2000자 제한 분할)."""
     generated_str = generated_at_kst.strftime("%Y-%m-%d %H:%M KST")
     enriched_items: list[dict[str, Any]] = []
 
@@ -244,10 +278,28 @@ def format_discord_messages(
 
     combined_budget = float(summary_stats.get("combined_budget", 0.0))
     sep = "-" * 50
-    blocks = [_format_single_item(item, generated_str) for item in enriched_items]
-    body = f"\n{sep}\n".join(blocks)
-    summary = f"{body}\n📌통합예산: ${combined_budget:,.2f}"
-    return [summary]
+    blocks: list[str] = []
+    for item in enriched_items:
+        blocks.extend(_split_block(_format_single_item(item, generated_str), limit))
+
+    messages: list[str] = []
+    current = ""
+    for block in blocks:
+        candidate = f"{current}\n{sep}\n{block}" if current else block
+        if len(candidate) > limit and current:
+            messages.append(current)
+            current = block
+        else:
+            current = candidate
+    if current:
+        messages.append(current)
+
+    summary_line = f"📌통합예산: ${combined_budget:,.2f}"
+    if messages and len(messages[-1]) + 1 + len(summary_line) <= limit:
+        messages[-1] = f"{messages[-1]}\n{summary_line}"
+    else:
+        messages.append(summary_line)
+    return messages
 
 
 def send_discord_message(

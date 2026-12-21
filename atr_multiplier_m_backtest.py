@@ -23,6 +23,7 @@ from atr_core_backtest import (
     _compute_composite_score,
 )
 from atr_core_rules import (
+    DEFAULT_BAND_PROFILES,
     attach_wilder_atr,
     compute_order_levels,
     fetch_ohlc,
@@ -83,6 +84,7 @@ def simulate_with_multiplier(
     n = int(INIT_N)
     c = float(INIT_C)
     default_pair = (float(buy_mult), float(sell_mult))
+    prof = DEFAULT_BAND_PROFILES.get(ticker.upper())
     cfg: dict[str, Any] = {
         "ticker": ticker,
         "lookback_period": REGIME_PERIOD if regime_pairs is not None else PERIOD,
@@ -94,6 +96,9 @@ def simulate_with_multiplier(
         "baseline_target": 0.0,
         "keep_min_one_share": KEEP_MIN_ONE_SHARE,
         "fill_mode": "loc",
+        "band_mode": prof.mode if prof is not None else "symmetric",
+        "band_clamp_low": prof.clamp_low if prof is not None else 0.5,
+        "band_clamp_high": prof.clamp_high if prof is not None else 1.8,
     }
     has_regime = "REGIME" in df.columns
 

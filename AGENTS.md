@@ -34,10 +34,14 @@ Not lazy about: input validation at trust boundaries, error handling that preven
 - **ATR14 LOC 알림기**: `atr_loc_notifier.py` (Discord 알림) + `atr_core_rules.py` (공용 규칙·ATR·주문 계산) —
   상태 파일 `portfolio_state.json` (종목별 `baseline` · `shares` · `operating_cash` · `buy_atr_mult` ·
   `sell_atr_mult` · `multiplier_m` · `execution_mode` · `atr_period` · `use_constant_baseline` ·
-  `keep_min_one_share`). 주문 계산 단일 소스는 `compute_order_levels()`:
+  `keep_min_one_share` · `band_mode` · `band_clamp_low` · `band_clamp_high` · `milestone_multiple`).
+  주문 계산 단일 소스는 `compute_order_levels()`:
   E = B ÷ N, `tx_size = B × (ATR ÷ close) × M`, H = min(1, C ÷ B), BM = min(1, H ÷ 35%),
-  매수 지정가 = E − buy_atr_mult × ATR, 매도 지정가 = E + sell_atr_mult × ATR,
-  수입 = 매도대금 × 50% × H (H < 50% 면 0). Wilder ATR14는 `attach_wilder_atr()`.
+  밴드 배율 h 는 `symmetric` 이면 1, `asymmetric_clamped` 이면 h_buy = clamp(1 ÷ H, low, high) · h_sell = clamp(H, low, high),
+  매수 지정가 = E − buy_atr_mult × h_buy × ATR, 매도 지정가 = E + sell_atr_mult × h_sell × ATR,
+  수입 = 매도대금 × 50% × H (H < 50% 면 0), 인출 신호 = 보유수량 × 종가 ≥ 유효 기준선 B × milestone_multiple.
+  SOXL 기본 밴드는 `asymmetric_clamped`, TQQQ 는 `symmetric` (`DEFAULT_BAND_PROFILES`).
+  Wilder ATR14는 `attach_wilder_atr()`.
   📅 **거래일 판정은 NYSE 달력(`pandas_market_calendars`)**: `expected_latest_trading_date()`가
   주말·미국 휴장일을 건너뛰고 마지막 거래일을 고릅니다(ET 16:00 이전이면 직전 거래일).
   🧱 **미확정 일봉 처리**: 마지막 일봉 `Close`가 `NaN`이면 그 봉을 버리지 않고 직전 확정 봉으로
@@ -49,7 +53,7 @@ Not lazy about: input validation at trust boundaries, error handling that preven
   LOC 체결 규칙: 마감가 ≤ 매수 지정가 / 마감가 ≥ 매도 지정가일 때 **종가로 체결** — 백테스트
   (`atr_core_backtest.py` · `health_threshold_backtest.py`)도 장중 터치가 아니라 종가 기준입니다.
   주문 채널 = LS증권 LOC(장마감 지정가). 봇은 주문을 넣지 않습니다(알림·가격만 제공).
-  알림 워크플로우 = `atr_loc_notifier.yml` (평일 22:00 UTC, 수동 `--dry-run` 지원).
+  알림 워크플로우 = `atr_loc_notifier.yml` (평일 00:00 UTC = 09:00 KST, 수동 `--dry-run` 지원).
   백테스트 = `atr_core_backtest.py` (승수 조합 스윕, `atr_mult_sweep_comparison.csv` 생성),
   `health_threshold_backtest.py` (현금건강도 임계치 6년 검증).
 - **약세 조기경보**: `bear_market_signals.py` (리포트 `signal_report.json` · CAPE 캐시 `cape_cache.json` ·

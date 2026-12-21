@@ -397,8 +397,8 @@ def compute_order_levels(
     milestone_mult = float(cfg.get("milestone_multiple", DEFAULT_MILESTONE_MULTIPLE))
     position_value = round(int_shares * safe_close, 2)
     total_equity = round(position_value + safe_cash, 2)
-    milestone_threshold = round(anchor_baseline * milestone_mult, 2)
-    milestone_triggered = anchor_baseline > 0 and position_value >= milestone_threshold
+    milestone_threshold = round(base * milestone_mult, 2)
+    milestone_triggered = base > 0 and position_value >= milestone_threshold
 
     plan: dict[str, Any] = {
         "ticker": cfg.get("ticker", ""),
@@ -459,8 +459,8 @@ def compute_order_levels(
             buy_qty = max(0, min(raw_qty, affordable))
             plan["buy_qty"] = buy_qty
             plan["buy_amount"] = round(buy_qty * buy_limit, 2)
-        if health <= 0:
-            plan["notes"].append("건강도 0% — 매수 중단 (매도 대금으로 현금을 다시 채울 때까지)")
+    if health <= 0:
+        plan["notes"].append("건강도 0% — 매수 중단 (매도 대금으로 현금을 다시 채울 때까지)")
 
     sell_limit = round(e_price + sell_mult * h_sell * safe_atr, 2)
     plan["sell_limit"] = sell_limit

@@ -7,7 +7,10 @@
       "buy_atr_mult": 2.0,
       "sell_atr_mult": 0.5,
       "multiplier_m": 0.25,
-      "milestone_multiple": 2.0
+      "milestone_multiple": 2.0,
+      "band_mode": "asymmetric_clamped",
+      "band_clamp_low": 0.5,
+      "band_clamp_high": 1.8
     }
   },
   "TQQQ": {
@@ -18,7 +21,10 @@
       "buy_atr_mult": 1.5,
       "sell_atr_mult": 1.5,
       "multiplier_m": 0.25,
-      "milestone_multiple": 2.0
+      "milestone_multiple": 2.0,
+      "band_mode": "symmetric",
+      "band_clamp_low": 0.5,
+      "band_clamp_high": 1.8
     }
   }
 }

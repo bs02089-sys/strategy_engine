@@ -56,7 +56,7 @@ def simulate_threshold(
         close_px = float(row.Close)
         atr_val = float(row.ATR)
 
-        current_health = (cash_c / baseline_b) if baseline_b > 0 else 1.0
+        current_health = compute_health(cash_c, baseline_b)
         health_curve[i] = current_health
         if current_health < threshold:
             throttled_days += 1

@@ -7,6 +7,7 @@ import vectorbt as vbt
 
 from atr_core_rules import (
     DEFAULT_ATR_PERIOD,
+    DEFAULT_BAND_PROFILES,
     attach_wilder_atr,
     compute_order_levels,
     fetch_ohlc,
@@ -45,6 +46,7 @@ TICKER_CANDIDATES: dict[str, list[tuple[float, float]]] = {
 
 
 def build_sim_cfg(ticker: str, buy_mult: float, sell_mult: float) -> dict[str, Any]:
+    prof = DEFAULT_BAND_PROFILES.get(ticker.upper())
     return {
         "ticker": ticker,
         "lookback_period": PERIOD,
@@ -56,6 +58,9 @@ def build_sim_cfg(ticker: str, buy_mult: float, sell_mult: float) -> dict[str, A
         "baseline_target": 0.0,
         "keep_min_one_share": KEEP_MIN_ONE_SHARE,
         "fill_mode": "loc",
+        "band_mode": prof.mode if prof is not None else "symmetric",
+        "band_clamp_low": prof.clamp_low if prof is not None else 0.5,
+        "band_clamp_high": prof.clamp_high if prof is not None else 1.8,
     }
 
 

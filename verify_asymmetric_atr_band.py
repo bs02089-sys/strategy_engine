@@ -1,3 +1,10 @@
+"""대칭 vs 비대칭 ATR 밴드 비교 연구용 스크립트.
+
+ponytail: 체결·인출 규칙(매수 10% 현금, 실현이익 30% 인출)이 실전
+`compute_order_levels()`(수입 = 매도대금 × 50% × H)와 다르므로, 이 스크립트의
+수익률을 실전 성과로 해석하지 말 것. 밴드 모양 비교 전용이다.
+"""
+
 import argparse
 import numpy as np
 import pandas as pd
@@ -71,7 +78,7 @@ def run_backtest(
             account_curve.append(acct_now)
             shadow_rows.append(
                 {
-                    "date": dt.strftime("%Y-%m-%d"),
+                    "date": f"{dt:%Y-%m-%d}",
                     "close": close,
                     "center": np.nan,
                     "health_pct": np.nan,
@@ -174,7 +181,7 @@ def run_backtest(
 
         shadow_rows.append(
             {
-                "date": dt.strftime("%Y-%m-%d"),
+                "date": f"{dt:%Y-%m-%d}",
                 "close": round(close, 4),
                 "center": round(center, 4),
                 "health_pct": round(health_raw * 100.0, 2),
