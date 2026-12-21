@@ -59,10 +59,7 @@ def expected_latest_trading_date(now_kst: datetime | None = None) -> date:
 
 
 def _latest_fast_price(ticker: str) -> float | None:
-    """일봉 마지막 봉이 지연될 때 fast_info 기준 최근 시세를 보조로 가져온다.
-
-    previousClose 는 다른 세션 값이 오는 경우가 있어 쓰지 않는다.
-    """
+    """일봉 마지막 봉이 지연될 때 fast_info 기준 최근 시세를 보조로 가져온다."""
     try:
         info = yf.Ticker(ticker).fast_info
         for key in ("lastPrice", "regularMarketPrice"):
@@ -81,13 +78,7 @@ def fetch_verified_ohlc(
     retry_delay_sec: float = 2.0,
     now_kst: datetime | None = None,
 ) -> tuple[pd.DataFrame, date, bool, float | None]:
-    """기대 최신 거래일 반영 여부를 확인하며 OHLC를 조회한다.
-
-    반환값: (df, price_date, is_stale, fallback_px)
-    - df 는 확정된 일봉만 담는다 (미확정 마지막 봉은 버리고 직전 확정 봉 Close 를 덮어쓰지 않는다).
-    - 보조 시세를 쓰면 price_date 를 기대 거래일로 두고 fallback_px 를 함께 돌려준다.
-    - 보조 시세가 없으면 price_date 는 마지막 확정 봉 날짜이고 fallback_px 는 None 이다.
-    """
+    """기대 최신 거래일 반영 여부를 확인하며 OHLC를 조회한다."""
     expected_date = expected_latest_trading_date(now_kst)
     last_df: pd.DataFrame | None = None
 
@@ -99,7 +90,6 @@ def fetch_verified_ohlc(
             required = [c for c in ("Open", "High", "Low", "Close") if c in cleaned.columns]
             if required:
                 cleaned = cleaned.dropna(subset=required)
-            # 기대 거래일 이후 봉(장중 미확정 당일 봉 등)은 확정 봉이 아니므로 버린다
             cleaned = cleaned[cleaned.index.date <= expected_date]
             if not cleaned.empty:
                 last_df = cleaned
@@ -219,11 +209,9 @@ def _format_single_item(item: dict[str, Any], generated_str: str) -> str:
     for note in plan.get("notes") or []:
         lines.append(f"  * 참고: {note}")
 
-    milestone_triggered = bool(plan.get("milestone_triggered", False))
-    milestone_threshold = float(plan.get("milestone_threshold", 0.0))
-    milestone_mult = float(cfg.get("milestone_multiple", 2.0))
-
-    if milestone_triggered:
+    if bool(plan.get("milestone_triggered", False)):
+        milestone_threshold = float(plan.get("milestone_threshold", 0.0))
+        milestone_mult = float(cfg.get("milestone_multiple", 2.0))
         lines.append(
             f"  * [{milestone_mult:g}배 인출 신호] 기준선(${baseline:,.2f})이"
             f" 목표(${milestone_threshold:,.2f}) 도달 — 현금 인출 검토"
