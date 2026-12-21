@@ -1,543 +1,353 @@
-"""SOXL/다중 종목 코어 포지션(ATR) 공통 규칙.
-
-실전 주문 계획(soxl_core_atr.py), 알림기(soxl_atr_loc_notifier.py),
-백테스트(soxl_core_atr_backtest.py)가 동일한 다중 종목 핵심 계산 함수를 사용한다.
-"""
+"""다중 종목 ATR14 LOC 주문 계획 디스코드 알림기 (최신 거래일 검증 포함)."""
 
 from __future__ import annotations
 
+import argparse
+from datetime import date, datetime, time, timedelta
+import functools
 import json
-import math
 import os
-from dataclasses import dataclass
-from datetime import datetime
 from pathlib import Path
+import sys
+import time as pytime
 from typing import Any
+from urllib import request
 from zoneinfo import ZoneInfo
 
 import pandas as pd
+import pandas_market_calendars as mcal
 import yfinance as yf
 
-try:
-    from dotenv import load_dotenv as _external_load_dotenv
-except ImportError:
-    _external_load_dotenv = None
+from atr_core_rules import (
+    ENV_FILE_PATH,
+    FILL_LABELS,
+    STATE_FILE_PATH,
+    TickerEntry,
+    attach_wilder_atr,
+    compute_portfolio_plans,
+    download_daily_raw,
+    load_dotenv,
+    load_portfolio_entries,
+    summarize_portfolio_plans,
+)
 
-STATE_FILE_PATH = Path("portfolio_state.json")
-ENV_FILE_PATH = Path(".env")
-DEFAULT_ATR_PERIOD = 14
-
-# 전략 카드 규칙
-HEALTH_FULL_BUY = 0.35              # Buy factor BM = min(1, H ÷ 35%)
-HEALTH_INCOME_MIN = 0.50            # 건강도 50% 미만이면 수입(income) 없음
-INCOME_RATE = 0.50                  # income = 매도대금 × 50% × H
-DEFAULT_SWEEP_EXCESS_RATIO = 0.50   # 운영현금이 기준선 대비 +50% 초과 시 스윕 후보
-DEFAULT_MILESTONE_MULTIPLE = 2.0    # 총자산이 기준선 대비 2.0배 도달 시 마일스톤
-
-FILL_LABELS = {"loc": "LOC", "limit": "지정가"}
-
-
-@dataclass(frozen=True)
-class BandProfile:
-    mode: str = "symmetric"  # "symmetric" | "asymmetric_clamped"
-    clamp_low: float = 0.5
-    clamp_high: float = 1.8
+ET_TZ = ZoneInfo("America/New_York")
+KST_TZ = ZoneInfo("Asia/Seoul")
+DEFAULT_DISCORD_TIMEOUT = 15.0
+_NYSE_CALENDAR = mcal.get_calendar("NYSE")
 
 
-DEFAULT_BAND_PROFILES: dict[str, BandProfile] = {
-    "SOXL": BandProfile(
-        mode="asymmetric_clamped",
-        clamp_low=0.5,
-        clamp_high=1.8,
-    ),
-    "TQQQ": BandProfile(
-        mode="symmetric",
-        clamp_low=0.5,
-        clamp_high=1.8,
-    ),
-}
-
-
-@dataclass
-class TickerEntry:
-    ticker: str
-    state: dict[str, Any]
-    cfg: dict[str, Any]
-
-
-# ─────────────────────────────────────────────
-# 설정 로드
-# ─────────────────────────────────────────────
-
-def load_dotenv(env_path: Path = ENV_FILE_PATH) -> None:
-    """.env 의 값을 환경변수로 읽는다. 이미 설정된 환경변수가 우선한다."""
-    candidates = [
-        env_path,
-        Path(__file__).resolve().parent / ".env",
-        Path.cwd() / ".env",
-    ]
-    target_path = next((p for p in candidates if p.is_file()), None)
-    if target_path is None:
-        return
-
-    if _external_load_dotenv is not None:
-        _external_load_dotenv(dotenv_path=target_path, override=False)
-        return
-
-    with target_path.open("r", encoding="utf-8") as f:
-        for raw_line in f:
-            line = raw_line.strip()
-            if not line or line.startswith("#") or "=" not in line:
-                continue
-            key, val = line.split("=", 1)
-            key = key.strip()
-            val = val.strip().strip('"').strip("'")
-            if key and key not in os.environ:
-                os.environ[key] = val
-
-
-def _require_key(raw: dict[str, Any], key: str, context: str = "") -> Any:
-    if raw.get(key) is None:
-        prefix = f"[{context}] " if context else ""
-        raise KeyError(f"{prefix}설정 파일에 필요한 값이 없습니다: {key}")
-    return raw[key]
-
-
-def parse_fill_mode(value: Any) -> str:
-    key = str(value).strip().lower()
-    mapping = {"loc": "loc", "limit": "limit", "지정가": "limit"}
-    if key not in mapping:
-        raise ValueError(f"execution_mode 는 loc 또는 limit(지정가)여야 합니다: {value!r}")
-    return mapping[key]
-
-
-def parse_band_mode(value: Any, ticker: str = "") -> str:
-    if value is None or str(value).strip() == "":
-        prof = DEFAULT_BAND_PROFILES.get(ticker.upper())
-        return prof.mode if prof is not None else "symmetric"
-    key = str(value).strip().lower()
-    if key not in {"symmetric", "asymmetric_clamped"}:
-        raise ValueError(
-            f"[{ticker}] band_mode 는 symmetric 또는 asymmetric_clamped 여야 합니다: {value!r}"
-        )
-    return key
-
-
-def _parse_ticker_entry(
-    raw: dict[str, Any],
-    default_ticker: str | None = None,
-) -> TickerEntry:
-    """단일 종목 블록(state + strategy_config)을 파싱한다."""
-    strat = raw.get("strategy_config")
-    params: dict[str, Any] = dict(raw)
-    if isinstance(strat, dict):
-        params.update(strat)
-
-    ticker_val = params.get("ticker") or default_ticker
-    if not ticker_val:
-        raise KeyError("설정 파일에 필요한 값이 없습니다: ticker")
-    ticker = str(ticker_val).strip().upper()
-
-    atr_period = int(params.get("atr_period", DEFAULT_ATR_PERIOD))
-    if atr_period <= 0:
-        raise ValueError(f"[{ticker}] atr_period 는 1 이상의 정수여야 합니다: {atr_period}")
-
-    multiplier_raw = params.get("multiplier_m", params.get("trade_multiplier"))
-    if multiplier_raw is None:
-        multiplier_m = 0.25
-    else:
-        multiplier_m = float(multiplier_raw)
-
-    if multiplier_m <= 0:
-        raise ValueError(f"[{ticker}] multiplier_m 은 0보다 커야 합니다: {multiplier_m}")
-
-    default_prof = DEFAULT_BAND_PROFILES.get(ticker, BandProfile())
-    clamp_low = float(params.get("band_clamp_low", default_prof.clamp_low))
-    clamp_high = float(params.get("band_clamp_high", default_prof.clamp_high))
-    if clamp_low <= 0 or clamp_high < clamp_low:
-        raise ValueError(
-            f"[{ticker}] 밴드 클램프 범위가 유효하지 않습니다: {clamp_low} ~ {clamp_high}"
-        )
-
-    baseline = float(_require_key(raw, "baseline", ticker))
-    sweep_ratio = float(params.get("sweep_excess_ratio", DEFAULT_SWEEP_EXCESS_RATIO))
-    milestone_mult = float(params.get("milestone_multiple", DEFAULT_MILESTONE_MULTIPLE))
-    if sweep_ratio < 0 or milestone_mult <= 0:
-        raise ValueError(
-            f"[{ticker}] sweep/milestone 설정이 유효하지 않습니다: {sweep_ratio}, {milestone_mult}"
-        )
-
-    state: dict[str, Any] = {
-        "ticker": ticker,
-        "baseline": baseline,
-        "shares": int(float(_require_key(raw, "shares", ticker))),
-        "operating_cash": float(_require_key(raw, "operating_cash", ticker)),
-    }
-
-    use_constant = bool(params.get("use_constant_baseline", False))
-    cfg: dict[str, Any] = {
-        "ticker": ticker,
-        "lookback_period": str(params.get("lookback_period", "2y")),
-        "atr_period": atr_period,
-        "buy_atr_mult": float(_require_key(params, "buy_atr_mult", ticker)),
-        "sell_atr_mult": float(_require_key(params, "sell_atr_mult", ticker)),
-        "multiplier_m": multiplier_m,
-        "use_constant_baseline": use_constant,
-        "baseline_target": float(params.get("baseline_target", 0.0)),
-        "keep_min_one_share": bool(params.get("keep_min_one_share", True)),
-        "fill_mode": parse_fill_mode(
-            params.get("execution_mode", params.get("fill_mode", "loc"))
-        ),
-        "band_mode": parse_band_mode(params.get("band_mode"), ticker),
-        "band_clamp_low": clamp_low,
-        "band_clamp_high": clamp_high,
-        "sweep_excess_ratio": sweep_ratio,
-        "milestone_multiple": milestone_mult,
-    }
-    cfg["baseline_mode"] = "constant" if cfg["use_constant_baseline"] else "card"
-    return TickerEntry(ticker=ticker, state=state, cfg=cfg)
-
-
-def load_portfolio_entries(path: Path = STATE_FILE_PATH) -> list[TickerEntry]:
-    """다중 종목 포트폴리오 JSON을 로드한다.
-
-    지원 형식:
-    1) 다중 종목 형식: {"SOXL": {...}, "TQQQ": {...}}
-    2) 단일 종목 형식: {"baseline": ..., "shares": ..., "operating_cash": ..., "strategy_config": {...}}
-    """
-    if not path.exists():
-        raise FileNotFoundError(f"설정 파일이 없습니다: {path}")
-
-    load_dotenv(ENV_FILE_PATH)
-
-    with path.open("r", encoding="utf-8") as f:
-        raw = json.load(f)
-
-    if not isinstance(raw, dict):
-        raise ValueError(f"설정 파일 최상위 구조가 JSON 객체가 아닙니다: {path}")
-
-    if "baseline" in raw:
-        return [_parse_ticker_entry(raw)]
-
-    entries: list[TickerEntry] = []
-    seen_tickers: set[str] = set()
-    for key, sub_raw in raw.items():
-        if isinstance(sub_raw, dict) and "baseline" in sub_raw:
-            entry = _parse_ticker_entry(sub_raw, default_ticker=str(key))
-            if entry.ticker in seen_tickers:
-                raise ValueError(f"중복된 종목 설정이 발견되었습니다: {entry.ticker}")
-            seen_tickers.add(entry.ticker)
-            entries.append(entry)
-
-    if not entries:
-        raise ValueError(f"설정 파일에서 유효한 종목 항목을 찾지 못했습니다: {path}")
-
-    return entries
-
-
-def load_all_states_and_configs(
-    path: Path = STATE_FILE_PATH,
-) -> list[tuple[dict[str, Any], dict[str, Any]]]:
-    """(state, cfg) 튜플 리스트 형태로 다중 종목 설정을 반환한다."""
-    return [(e.state, e.cfg) for e in load_portfolio_entries(path)]
-
-
-def load_state_and_config(path: Path = STATE_FILE_PATH) -> tuple[dict[str, Any], dict[str, Any]]:
-    """첫 번째 종목의 (state, cfg)를 반환한다."""
-    entries = load_portfolio_entries(path)
-    first = entries[0]
-    return first.state, first.cfg
-
-
-# ─────────────────────────────────────────────
-# 데이터 및 ATR 계산
-# ─────────────────────────────────────────────
-
-def download_daily_raw(ticker: str, period: str) -> pd.DataFrame:
-    """yfinance 일봉 OHLC 원본을 조회한다 (컬럼 평탄화 포함, 빈 결과는 빈 DataFrame)."""
-    df = yf.download(
-        ticker,
-        period=period,
-        interval="1d",
-        auto_adjust=True,
-        progress=False,
-        threads=False,
+@functools.lru_cache(maxsize=32)
+def _last_market_day(on_or_before: date) -> date:
+    """NYSE 기준 on_or_before 이하의 마지막 거래일 (주말·미국 휴장일 제외)."""
+    days = _NYSE_CALENDAR.valid_days(
+        start_date=(on_or_before - timedelta(days=20)).isoformat(),
+        end_date=on_or_before.isoformat(),
     )
-    if df is None or df.empty:
-        hist = yf.Ticker(ticker).history(period=period, interval="1d", auto_adjust=True)
-        df = hist if hist is not None else pd.DataFrame()
-    if df is not None and not df.empty and hasattr(df.columns, "nlevels") and df.columns.nlevels > 1:
-        df.columns = df.columns.get_level_values(0)
-    return df
+    if len(days) == 0:
+        raise RuntimeError(f"NYSE 거래일을 찾지 못했습니다: {on_or_before}")
+    return date.fromisoformat(str(days[-1])[:10])
 
 
-def fetch_ohlc(ticker: str, period: str) -> pd.DataFrame:
-    df = download_daily_raw(ticker, period)
-    if df is None or df.empty:
-        raise RuntimeError(f"{ticker} 일봉 데이터를 불러오지 못했습니다.")
-
-    required_cols = ["Open", "High", "Low", "Close"]
-    missing = [col for col in required_cols if col not in df.columns]
-    if missing:
-        raise RuntimeError(f"{ticker} 일봉 데이터에 필수 컬럼이 없습니다: {', '.join(missing)}")
-
-    df = df[required_cols].dropna().copy()
-    df = df[df["Close"].astype(float) > 0].copy()
-    df = df.sort_index()
-    df = df[~df.index.duplicated(keep="last")]
-
-    # 미국 정규장 마감(16:15 ET) 이전 미확정 당일 일봉 제외 안전장치
-    now_et = datetime.now(ZoneInfo("America/New_York"))
-    if not df.empty and df.index[-1].date() == now_et.date():
-        if now_et.hour < 16 or (now_et.hour == 16 and now_et.minute < 15):
-            df = df.iloc[:-1]
-
-    if df.empty:
-        raise RuntimeError(f"{ticker} 유효한 확정 일봉 데이터가 없습니다.")
-    return df
+def expected_latest_trading_date(now_kst: datetime | None = None) -> date:
+    """현재 시각 기준으로 확정되었어야 할 가장 최근 미국 정규장 거래일을 반환한다."""
+    now_et = (now_kst or datetime.now(KST_TZ)).astimezone(ET_TZ)
+    d = now_et.date()
+    if now_et.time() < time(16, 0):
+        d -= timedelta(days=1)
+    return _last_market_day(d)
 
 
-def attach_wilder_atr(raw_df: pd.DataFrame, atr_period: int) -> pd.DataFrame:
-    """Wilder ATR 을 'ATR' 컬럼으로 붙인다 (워밍업 구간은 제거)."""
-    if atr_period <= 0:
-        raise ValueError(f"atr_period 는 1 이상의 정수여야 합니다: {atr_period}")
+def _latest_fast_price(ticker: str) -> float | None:
+    """일봉 마지막 봉이 지연될 때 fast_info 기준 최근 시세를 보조로 가져온다.
 
-    df = raw_df.copy()
-    if df.empty or len(df) <= atr_period:
-        df["ATR"] = pd.Series(dtype="float64", index=df.index)
-        return df.iloc[0:0].copy()
-
-    highs = df["High"].astype(float).tolist()
-    lows = df["Low"].astype(float).tolist()
-    closes = df["Close"].astype(float).tolist()
-
-    trs = [float("nan")]
-    for i in range(1, len(closes)):
-        trs.append(
-            max(
-                highs[i] - lows[i],
-                abs(highs[i] - closes[i - 1]),
-                abs(lows[i] - closes[i - 1]),
-            )
-        )
-
-    atr_series = [float("nan")] * len(closes)
-    curr_atr = sum(trs[1 : atr_period + 1]) / float(atr_period)
-    atr_series[atr_period] = curr_atr
-    for i in range(atr_period + 1, len(closes)):
-        curr_atr = (curr_atr * (atr_period - 1) + trs[i]) / float(atr_period)
-        atr_series[i] = curr_atr
-
-    df["ATR"] = atr_series
-    return df.dropna(subset=["ATR"]).copy()
-
-
-# ─────────────────────────────────────────────
-# 주문 규칙 (다중 종목 공통)
-# ─────────────────────────────────────────────
-
-def effective_baseline(baseline: float, cfg: dict[str, Any]) -> float:
-    """고정 기준선은 use_constant_baseline 이 켜져 있고 baseline_target > 0 일 때만 사용."""
-    if cfg.get("use_constant_baseline") and float(cfg.get("baseline_target", 0.0)) > 0:
-        return float(cfg["baseline_target"])
-    return float(baseline)
-
-
-def compute_health(cash: float, base: float) -> float:
-    """운영현금 건강도 H = min(100%, C ÷ B)."""
-    return min(1.0, max(0.0, cash / base)) if base > 0 else 0.0
-
-
-def buy_factor(health: float, full_buy: float = HEALTH_FULL_BUY) -> float:
-    """Buy factor BM = min(1, H ÷ full_buy). 기본 full_buy = 35%."""
-    if full_buy <= 0:
-        return 0.0
-    return min(1.0, max(0.0, health) / full_buy)
-
-
-def income_for_sale(proceeds: float, health: float) -> float:
-    """매도 대금 중 사용자에게 나가는 수입. 건강도 50% 미만이면 0."""
-    return proceeds * INCOME_RATE * health if health >= HEALTH_INCOME_MIN else 0.0
-
-
-def band_health_multipliers(
-    health: float,
-    band_mode: str,
-    clamp_low: float = 0.5,
-    clamp_high: float = 1.8,
-) -> tuple[float, float]:
-    """밴드 모드별 매수/매도 배율. asymmetric_clamped: clip(1/H), clip(H). symmetric: 1, 1."""
-    if band_mode == "asymmetric_clamped":
-        safe_h = max(float(health), 1e-4)
-        return (
-            min(max(1.0 / safe_h, clamp_low), clamp_high),
-            min(max(safe_h, clamp_low), clamp_high),
-        )
-    return 1.0, 1.0
-
-
-def compute_order_levels(
-    baseline: float,
-    shares: float,
-    cash: float,
-    ref_close: float,
-    ref_atr: float,
-    cfg: dict[str, Any],
-) -> dict[str, Any]:
-    """단일 종목의 오늘 지정가·정수 수량 계획 및 수익 확정 트리거를 계산한다."""
-    buy_mult = float(cfg["buy_atr_mult"])
-    sell_mult = float(cfg["sell_atr_mult"])
-    mult_m = float(cfg["multiplier_m"])
-    keep_min_one = bool(cfg.get("keep_min_one_share", True))
-
-    safe_close = max(0.0, float(ref_close))
-    safe_atr = max(0.0, float(ref_atr))
-    safe_cash = max(0.0, float(cash))
-    int_shares = int(math.floor(shares))
-    anchor_baseline = float(baseline)
-
-    base = effective_baseline(anchor_baseline, cfg)
-    atr_pct = (safe_atr / safe_close) if safe_close > 0 else 0.0
-    tx_size = round(base * atr_pct * mult_m, 2)
-    health = compute_health(safe_cash, base)
-    bm = buy_factor(health, float(cfg.get("health_full_buy", HEALTH_FULL_BUY)))
-    buy_budget = round(tx_size * bm, 2)
-
-    sweep_ratio = float(cfg.get("sweep_excess_ratio", DEFAULT_SWEEP_EXCESS_RATIO))
-    milestone_mult = float(cfg.get("milestone_multiple", DEFAULT_MILESTONE_MULTIPLE))
-
-    sweep_threshold = round(base * (1.0 + sweep_ratio), 2)
-    sweep_excess = round(max(0.0, safe_cash - sweep_threshold), 2)
-    sweep_triggered = base > 0 and safe_cash >= sweep_threshold
-
-    total_equity = round(int_shares * safe_close + safe_cash, 2)
-    milestone_threshold = round(anchor_baseline * milestone_mult, 2)
-    milestone_triggered = anchor_baseline > 0 and total_equity >= milestone_threshold
-
-    plan: dict[str, Any] = {
-        "ticker": cfg.get("ticker", ""),
-        "state_baseline": round(anchor_baseline, 2),
-        "effective_baseline": round(base, 2),
-        "atr_pct": atr_pct,
-        "health": health,
-        "buy_factor": bm,
-        "tx_size": tx_size,
-        "buy_budget": buy_budget,
-        "e_price": 0.0,
-        "buy_limit": 0.0,
-        "sell_limit": 0.0,
-        "buy_amount": 0.0,
-        "sell_amount": 0.0,
-        "total_budget": 0.0,
-        "buy_qty": 0,
-        "sell_qty": 0,
-        "day_one_qty": 0,
-        "income_if_sold": 0.0,
-        "band_mode": "",
-        "band_h_buy": 1.0,
-        "band_h_sell": 1.0,
-        "total_equity": total_equity,
-        "sweep_threshold": sweep_threshold,
-        "sweep_excess": sweep_excess,
-        "sweep_triggered": sweep_triggered,
-        "milestone_threshold": milestone_threshold,
-        "milestone_triggered": milestone_triggered,
-        "notes": [],
-    }
-
-    if int_shares <= 0:
-        day_one_qty = int(math.floor(base / safe_close)) if safe_close > 0 else 0
-        plan["day_one_qty"] = day_one_qty
-        plan["notes"].append(
-            f"보유수량 0 — E 계산 불가. 초기 진입 기준 약 {day_one_qty:,}주(B÷현재가) 검토"
-        )
-        return plan
-
-    e_price = base / int_shares
-    plan["e_price"] = round(e_price, 2)
-    band_mode = parse_band_mode(cfg.get("band_mode"), str(cfg.get("ticker", "")))
-    clamp_low = float(cfg.get("band_clamp_low", 0.5))
-    clamp_high = float(cfg.get("band_clamp_high", 1.8))
-    h_buy, h_sell = band_health_multipliers(health, band_mode, clamp_low, clamp_high)
-    plan["band_mode"] = band_mode
-    plan["band_h_buy"] = round(h_buy, 4)
-    plan["band_h_sell"] = round(h_sell, 4)
-
-    raw_buy_limit = e_price - buy_mult * h_buy * safe_atr
-    if raw_buy_limit <= 0:
-        plan["notes"].append("매수 지정가가 0 이하(E − ATR×배수 ≤ 0) — 오늘은 매수 주문 없음")
-    else:
-        buy_limit = round(raw_buy_limit, 2)
-        plan["buy_limit"] = buy_limit
-        if buy_limit > 0:
-            raw_qty = int(math.floor(buy_budget / buy_limit))
-            affordable = int(math.floor(safe_cash / buy_limit))
-            buy_qty = max(0, min(raw_qty, affordable))
-            plan["buy_qty"] = buy_qty
-            plan["buy_amount"] = round(buy_qty * buy_limit, 2)
-        if health <= 0:
-            plan["notes"].append("건강도 0% — 매수 중단 (매도 대금으로 현금을 다시 채울 때까지)")
-
-    sell_limit = round(e_price + sell_mult * h_sell * safe_atr, 2)
-    plan["sell_limit"] = sell_limit
-    if sell_limit > 0:
-        max_sellable = max(0, int_shares - 1) if keep_min_one else int_shares
-        sell_qty = min(max_sellable, int(math.floor(tx_size / sell_limit)))
-        plan["sell_qty"] = sell_qty
-        plan["sell_amount"] = round(sell_qty * sell_limit, 2)
-        if keep_min_one and int_shares == 1:
-            plan["notes"].append("최소 1주 유지 규칙(E 정의 보존) — 매도 주문 보류")
-
-    plan["income_if_sold"] = round(income_for_sale(plan["sell_amount"], health), 2)
-    plan["total_budget"] = round(plan["buy_amount"] + plan["sell_amount"], 2)
-
-    if health < HEALTH_INCOME_MIN:
-        plan["notes"].append("건강도 50% 미만 — 매도 대금 현금 복구 우선")
-
-    return plan
-
-
-def compute_portfolio_plans(
-    entries: list[TickerEntry],
-    market_map: dict[str, dict[str, Any]],
-) -> list[dict[str, Any]]:
-    """다중 종목 목록과 종목별 시세({ticker: {"date": ..., "close": ..., "atr": ...}})를 받아
-    종목별 주문 계획 리스트를 반환한다.
+    previousClose 는 다른 세션 값이 오는 경우가 있어 쓰지 않는다.
     """
-    results: list[dict[str, Any]] = []
+    try:
+        info = yf.Ticker(ticker).fast_info
+        for key in ("lastPrice", "regularMarketPrice"):
+            val = info.get(key) if hasattr(info, "get") else getattr(info, key, None)
+            if val is not None and float(val) > 0:
+                return float(val)
+    except Exception:
+        return None
+    return None
+
+
+def fetch_verified_ohlc(
+    ticker: str,
+    period: str,
+    max_retries: int = 4,
+    retry_delay_sec: float = 2.0,
+    now_kst: datetime | None = None,
+) -> tuple[pd.DataFrame, date, bool, float | None]:
+    """기대 최신 거래일 반영 여부를 확인하며 OHLC를 조회한다.
+
+    반환값: (df, price_date, is_stale, fallback_px)
+    - df 는 확정된 일봉만 담는다 (미확정 마지막 봉은 버리고 직전 확정 봉 Close 를 덮어쓰지 않는다).
+    - 보조 시세를 쓰면 price_date 를 기대 거래일로 두고 fallback_px 를 함께 돌려준다.
+    - 보조 시세가 없으면 price_date 는 마지막 확정 봉 날짜이고 fallback_px 는 None 이다.
+    """
+    expected_date = expected_latest_trading_date(now_kst)
+    last_df: pd.DataFrame | None = None
+
+    for attempt in range(max_retries):
+        df = download_daily_raw(ticker, period)
+        if df is not None and not df.empty:
+            cleaned = df.copy()
+            cleaned.index = pd.to_datetime(cleaned.index).tz_localize(None)
+            required = [c for c in ("Open", "High", "Low", "Close") if c in cleaned.columns]
+            if required:
+                cleaned = cleaned.dropna(subset=required)
+            # 기대 거래일 이후 봉(장중 미확정 당일 봉 등)은 확정 봉이 아니므로 버린다
+            cleaned = cleaned[cleaned.index.date <= expected_date]
+            if not cleaned.empty:
+                last_df = cleaned
+                last_date = cleaned.index[-1].date()
+                if last_date >= expected_date:
+                    return cleaned, last_date, False, None
+
+        if attempt < max_retries - 1:
+            pytime.sleep(retry_delay_sec * (attempt + 1))
+
+    if last_df is None or last_df.empty:
+        raise RuntimeError(f"{ticker} OHLC 데이터를 불러오지 못했습니다.")
+
+    last_date = last_df.index[-1].date()
+    fallback_px = _latest_fast_price(ticker)
+    if fallback_px is not None and last_date < expected_date:
+        return last_df, expected_date, True, float(fallback_px)
+
+    return last_df, last_date, (last_date < expected_date), None
+
+
+def fetch_market_map(
+    entries: list[TickerEntry],
+    now_kst: datetime | None = None,
+) -> dict[str, dict[str, Any]]:
+    """종목별 시세와 Wilder ATR을 계산해 반환한다."""
+    market_map: dict[str, dict[str, Any]] = {}
     for entry in entries:
-        mdata = market_map[entry.ticker]
-        plan = compute_order_levels(
-            baseline=entry.state["baseline"],
-            shares=entry.state["shares"],
-            cash=entry.state["operating_cash"],
-            ref_close=float(mdata["close"]),
-            ref_atr=float(mdata["atr"]),
-            cfg=entry.cfg,
+        ticker = entry.ticker.upper()
+        period = str(entry.cfg.get("lookback_period", "2y"))
+        atr_period = int(entry.cfg.get("atr_period", 14))
+
+        raw_df, as_of_date, is_stale, fallback_px = fetch_verified_ohlc(
+            ticker=ticker,
+            period=period,
+            now_kst=now_kst,
         )
-        results.append(
-            {
-                "ticker": entry.ticker,
-                "state": entry.state,
-                "cfg": entry.cfg,
-                "date": mdata.get("date", ""),
-                "close": float(mdata["close"]),
-                "atr": float(mdata["atr"]),
-                "plan": plan,
-            }
-        )
-    return results
+        atr_df = attach_wilder_atr(raw_df, atr_period).dropna(subset=["ATR"])
+        if atr_df.empty:
+            raise RuntimeError(f"{ticker} ATR 계산에 필요한 일봉 데이터가 부족합니다.")
+        latest = atr_df.iloc[-1]
+        close_px = float(fallback_px) if fallback_px is not None else float(latest["Close"])
+        atr_val = float(latest["ATR"])
+        date_str = as_of_date.isoformat()
+        last_bar_date = f"{atr_df.index[-1]:%Y-%m-%d}"
+
+        market_map[ticker] = {
+            "df": atr_df,
+            "date": date_str,
+            "last_bar_date": last_bar_date,
+            "is_stale": is_stale,
+            "used_fallback": fallback_px is not None,
+            "close": close_px,
+            "atr": atr_val,
+            "atr_pct": (atr_val / close_px) if close_px > 0 else 0.0,
+        }
+    return market_map
 
 
-def summarize_portfolio_plans(items: list[dict[str, Any]]) -> dict[str, float]:
-    """다중 종목 주문 계획의 총 매수/매도/수입/통합예산을 집계한다."""
-    total_buy = round(sum(item["plan"]["buy_amount"] for item in items), 2)
-    total_sell = round(sum(item["plan"]["sell_amount"] for item in items), 2)
-    total_income = round(sum(item["plan"]["income_if_sold"] for item in items), 2)
-    combined_budget = round(sum(item["plan"]["total_budget"] for item in items), 2)
-    return {
-        "total_buy_amount": total_buy,
-        "total_sell_amount": total_sell,
-        "total_expected_income": total_income,
-        "combined_budget": combined_budget,
-    }
+def _format_single_item(item: dict[str, Any], generated_str: str) -> str:
+    """compute_portfolio_plans 반환 항목 1개를 알림 텍스트로 포맷한다."""
+    ticker = str(item.get("ticker", "")).upper()
+    state = item.get("state") or {}
+    cfg = item.get("cfg") or {}
+    plan = item.get("plan") or {}
+
+    buy_mult = float(cfg.get("buy_atr_mult", 0.0))
+    sell_mult = float(cfg.get("sell_atr_mult", 0.0))
+    m_val = float(cfg.get("multiplier_m", 0.25))
+    fill_label = FILL_LABELS.get(str(cfg.get("fill_mode", "loc")).lower(), "LOC")
+
+    close_date = str(item.get("date", ""))
+    close_px = float(item.get("close", 0.0))
+    atr_val = float(item.get("atr", 0.0))
+    atr_pct = float(plan.get("atr_pct", 0.0)) * 100.0
+
+    shares = int(state.get("shares", 0))
+    cash = float(state.get("operating_cash", 0.0))
+    baseline = float(plan.get("effective_baseline", state.get("baseline", 0.0)))
+    eq_price = float(plan.get("e_price", 0.0))
+
+    health_pct = float(plan.get("health", 0.0)) * 100.0
+    bm_pct = float(plan.get("buy_factor", 0.0)) * 100.0
+
+    buy_limit = float(plan.get("buy_limit", 0.0))
+    buy_qty = int(plan.get("buy_qty", 0))
+    buy_amt = float(plan.get("buy_amount", 0.0))
+
+    sell_limit = float(plan.get("sell_limit", 0.0))
+    sell_qty = int(plan.get("sell_qty", 0))
+    sell_amt = float(plan.get("sell_amount", 0.0))
+    total_budget = float(plan.get("total_budget", 0.0))
+
+    lines = [
+        f"[{ticker} ATR14 {fill_label} 주문 계획] ({generated_str})",
+        f"- 적용 승수: Buy {buy_mult:.2f}x / Sell {sell_mult:.2f}x (M={m_val:.2f})",
+        f"- 전일 종가({close_date}): ${close_px:,.2f} | ATR14: ${atr_val:,.2f} ({atr_pct:.2f}%)",
+        f"- 보유수량(N): {shares:,}주 | 운영현금(C): ${cash:,.2f}",
+        f"- 기준선(B): ${baseline:,.2f} | 균형가(E): ${eq_price:,.2f}",
+        f"- 현금건강도(H): {health_pct:.1f}% | 매수비율(BM): {bm_pct:.1f}%",
+        f"- 매수 {fill_label}: ${buy_limit:,.2f}({buy_qty:,}주/${buy_amt:,.2f})",
+        f"- 매도 {fill_label}: ${sell_limit:,.2f}({sell_qty:,}주/${sell_amt:,.2f})",
+        f"- 총예산: ${total_budget:,.2f}",
+    ]
+
+    if bool(item.get("is_stale", False)):
+        last_bar_date = str(item.get("last_bar_date", close_date))
+        if bool(item.get("used_fallback", False)):
+            lines.insert(
+                1,
+                f"  * 주의: 일봉 최신일({last_bar_date}) 미확정 — {close_date} 보조 시세 반영됨"
+                f" (ATR14는 {last_bar_date} 기준)",
+            )
+        else:
+            lines.insert(1, f"  * 주의: 일봉 최신일({last_bar_date}) 지연 — 보조 시세 없음")
+
+    for note in plan.get("notes") or []:
+        lines.append(f"  * 참고: {note}")
+
+    sweep_triggered = bool(plan.get("sweep_triggered", False))
+    milestone_triggered = bool(plan.get("milestone_triggered", False))
+    sweep_threshold = float(plan.get("sweep_threshold", 0.0))
+    sweep_excess = float(plan.get("sweep_excess", 0.0))
+    total_equity = float(plan.get("total_equity", 0.0))
+    milestone_threshold = float(plan.get("milestone_threshold", 0.0))
+    milestone_mult = float(cfg.get("milestone_multiple", 2.0))
+
+    if sweep_triggered:
+        lines.append(
+            f"  * [초과현금 인출] 운영현금(${cash:,.2f})이 기준선 150%(${sweep_threshold:,.2f}) 초과"
+            f" (초과분 ${sweep_excess:,.2f}) — 초과 현금 일부 인출 요망"
+        )
+    if milestone_triggered:
+        lines.append(
+            f"  * [{milestone_mult:g}배 목표 달성] 총자산(${total_equity:,.2f})이"
+            f" 목표(${milestone_threshold:,.2f}) 도달 — 원금 분리/수익 확정 요망"
+        )
+
+    return "\n".join(lines)
+
+
+def format_discord_messages(
+    items: list[dict[str, Any]],
+    summary_stats: dict[str, float],
+    market_map: dict[str, dict[str, Any]],
+    generated_at_kst: datetime,
+) -> list[str]:
+    """종목별 주문 계획과 통합예산 메시지를 생성한다."""
+    generated_str = generated_at_kst.strftime("%Y-%m-%d %H:%M KST")
+    enriched_items: list[dict[str, Any]] = []
+
+    for item in items:
+        copied = dict(item)
+        ticker = str(copied.get("ticker", "")).upper()
+        m_info = market_map.get(ticker, {})
+        if m_info.get("date"):
+            copied["date"] = m_info["date"]
+        copied["last_bar_date"] = str(m_info.get("last_bar_date", copied.get("date", "")))
+        copied["is_stale"] = bool(m_info.get("is_stale", False))
+        copied["used_fallback"] = bool(m_info.get("used_fallback", False))
+        enriched_items.append(copied)
+
+    combined_budget = float(summary_stats.get("combined_budget", 0.0))
+    sep = "-" * 50
+    blocks = [_format_single_item(item, generated_str) for item in enriched_items]
+    body = f"\n{sep}\n".join(blocks)
+    summary = f"{body}\n📌통합예산: ${combined_budget:,.2f}"
+    return [summary]
+
+
+def send_discord_message(
+    webhook_url: str,
+    content: str,
+    timeout: float = DEFAULT_DISCORD_TIMEOUT,
+) -> None:
+    """디스코드 웹훅으로 메시지를 전송한다."""
+    payload = json.dumps({"content": content}).encode("utf-8")
+    req = request.Request(
+        url=webhook_url,
+        data=payload,
+        headers={
+            "Content-Type": "application/json",
+            "User-Agent": "Mozilla/5.0",
+        },
+        method="POST",
+    )
+    with request.urlopen(req, timeout=timeout) as resp:
+        if resp.status not in (200, 204):
+            raise RuntimeError(f"디스코드 웹훅 응답 오류: HTTP {resp.status}")
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="다중 종목 ATR14 LOC 주문 계획 디스코드 알림기")
+    parser.add_argument(
+        "--state-file",
+        type=Path,
+        default=STATE_FILE_PATH,
+        help="포트폴리오 상태 JSON 경로",
+    )
+    parser.add_argument(
+        "--env-file",
+        type=Path,
+        default=ENV_FILE_PATH,
+        help=".env 파일 경로",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="디스코드 발송 없이 콘솔에만 출력",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    load_dotenv(args.env_file)
+
+    now_kst = datetime.now(KST_TZ)
+    entries = load_portfolio_entries(args.state_file)
+    market_map = fetch_market_map(entries, now_kst=now_kst)
+    items = compute_portfolio_plans(entries, market_map)
+    summary_stats = summarize_portfolio_plans(items)
+    messages = format_discord_messages(
+        items=items,
+        summary_stats=summary_stats,
+        market_map=market_map,
+        generated_at_kst=now_kst,
+    )
+
+    for idx, msg in enumerate(messages):
+        if idx > 0:
+            print()
+        print(msg)
+
+    if args.dry_run:
+        return 0
+
+    webhook_url = os.getenv("DISCORD_WEBHOOK", "").strip()
+    if not webhook_url:
+        print("오류: DISCORD_WEBHOOK 환경변수가 설정되지 않았습니다.", file=sys.stderr)
+        return 1
+
+    for msg in messages:
+        send_discord_message(webhook_url, msg, timeout=DEFAULT_DISCORD_TIMEOUT)
+
+    print(f"디스코드 전송 완료 ({len(messages)}건)")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
