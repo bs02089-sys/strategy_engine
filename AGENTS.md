@@ -34,12 +34,15 @@ Not lazy about: input validation at trust boundaries, error handling that preven
 - **ATR14 LOC 알림기**: `atr_loc_notifier.py` (Discord 알림) + `atr_core_rules.py` (공용 규칙·ATR·주문 계산) —
   상태 파일 `portfolio_state.json` (종목별 `baseline` · `shares` · `operating_cash` · `buy_atr_mult` ·
   `sell_atr_mult` · `multiplier_m` · `execution_mode` · `atr_period` · `use_constant_baseline` ·
-  `keep_min_one_share` · `band_mode` · `band_clamp_low` · `band_clamp_high` · `milestone_multiple`).
+  `keep_min_one_share` · `band_mode` · `band_clamp_low` · `band_clamp_high` · `milestone_multiple` ·
+  `high_withdraw_drawdown_pct`(기본 0 = 꺼짐) · `high_lookback_days`).
   주문 계산 단일 소스는 `compute_order_levels()`:
   E = B ÷ N, `tx_size = B × (ATR ÷ close) × M`, H = min(1, C ÷ B), BM = min(1, H ÷ 35%),
   밴드 배율 h 는 `symmetric` 이면 1, `asymmetric_clamped` 이면 h_buy = clamp(1 ÷ H, low, high) · h_sell = clamp(H, low, high),
   매수 지정가 = E − buy_atr_mult × h_buy × ATR, 매도 지정가 = E + sell_atr_mult × h_sell × ATR,
-  수입 = 매도대금 × 50% × H (H < 50% 면 0), 인출 신호 = 보유수량 × 종가 ≥ 유효 기준선 B × milestone_multiple.
+  수입 = 매도대금 × 50% × H (H < 50% 면 0), 인출 신호 = 보유수량 × 종가 ≥ 유효 기준선 B × milestone_multiple
+  **OR** 고점 되돌림(종가 ≤ 최근 N일 최고 종가 × (1 − d)로 전일까지는 아니었고 오늘 처음 내려온 날 —
+  상태 필드 없이 전일 비교로 반복을 막는다. `rolling_high_series()`·`compute_order_levels(rolling_high=...)`).
   SOXL 기본 밴드는 `asymmetric_clamped`, TQQQ 는 `symmetric` (`DEFAULT_BAND_PROFILES`).
   Wilder ATR14는 `attach_wilder_atr()`.
   📅 **거래일 판정은 NYSE 달력(`pandas_market_calendars`)**: `expected_latest_trading_date()`가
@@ -55,9 +58,10 @@ Not lazy about: input validation at trust boundaries, error handling that preven
   주문 채널 = LS증권 LOC(장마감 지정가). 봇은 주문을 넣지 않습니다(알림·가격만 제공).
   알림 워크플로우 = `atr_loc_notifier.yml` (평일 00:00 UTC = 09:00 KST, 수동 `--dry-run` 지원).
   백테스트 = `atr_core_backtest.py` 통합 스크립트 (`--only sweep` 승수 조합 스윕 ·
-  `--only m` multiplier_m 비교 · `--only regime` 레짐 롤링 · `--only band` 대칭/비대칭 밴드 검증,
+  `--only m` multiplier_m 비교 · `--only regime` 레짐 롤링 · `--only band` 대칭/비대칭 밴드 검증 ·
+  `--only withdraw` 인출 신호(마일스톤 vs 고점 되돌림) 비교,
   각각 `atr_mult_sweep_comparison.csv` · `atr_multiplier_m_comparison.csv` ·
-  `atr_regime_rolling_comparison.csv` · `atr_band_comparison.csv` 생성),
+  `atr_regime_rolling_comparison.csv` · `atr_band_comparison.csv` · `atr_withdraw_comparison.csv` 생성),
   `health_threshold_backtest.py` (현금건강도 임계치 6년 검증).
 - **약세 조기경보**: `bear_market_signals.py` (리포트 `signal_report.json` · CAPE 캐시 `cape_cache.json` ·
   WF `bear_market_signals.yml`(리포트와 함께 `cape_cache.json` 도 커밋 — 러너가 일회성이라 커밋해야
