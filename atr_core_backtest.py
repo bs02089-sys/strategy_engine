@@ -105,6 +105,15 @@ def build_sim_cfg(
     }
 
 
+def _mdd_pct(values: list[float]) -> float:
+    """자산 곡선의 최대낙폭(%)."""
+    if not values:
+        return 0.0
+    s = pd.Series(values, dtype=float)
+    peak = s.cummax()
+    return round(float(((s / peak) - 1.0).min()) * 100.0, 2)
+
+
 def simulate_orders(
     ticker: str,
     df: pd.DataFrame,
@@ -140,6 +149,10 @@ def simulate_orders(
     sell_fills = 0
     sub_35_days = 0
     zero_health_days = 0
+    total_withdrawn = 0.0
+    account_curve = [round(c + n * first_close, 2)]
+    stock_curve = [round(n * first_close, 2)]
+    total_curve = [round(c + n * first_close, 2)]
     buy_clamp_low_days = 0
     buy_clamp_high_days = 0
     sell_clamp_low_days = 0
@@ -152,11 +165,17 @@ def simulate_orders(
         day_close = float(df["Close"].iloc[i])
 
         if prev_close <= 0 or prev_atr <= 0:
+            account_curve.append(round(c + n * day_close, 2))
+            stock_curve.append(round(n * day_close, 2))
+            total_curve.append(round(c + n * day_close + total_withdrawn, 2))
             continue
 
         reg_raw = df["REGIME"].iloc[i] if has_regime else None
         reg = reg_raw if isinstance(reg_raw, str) else None
         if allowed_regimes is not None and reg not in allowed_regimes:
+            account_curve.append(round(c + n * day_close, 2))
+            stock_curve.append(round(n * day_close, 2))
+            total_curve.append(round(c + n * day_close + total_withdrawn, 2))
             continue
         cur_buy, cur_sell = default_pair
         if regime_pairs is not None and reg in regime_pairs:
@@ -211,10 +230,15 @@ def simulate_orders(
             income = round(float(income_for_sale(proceeds, health_val)), 2)
             retained = max(0.0, round(proceeds - income, 2))
             c = round(c + retained, 2)
+            total_withdrawn += income
             n = int(n - sell_qty)
             order_sizes.loc[idx] = float(-sell_qty)
             order_prices.loc[idx] = day_close
             sell_fills += 1
+
+        account_curve.append(round(c + n * day_close, 2))
+        stock_curve.append(round(n * day_close, 2))
+        total_curve.append(round(c + n * day_close + total_withdrawn, 2))
 
     final_h_pct = round(min(1.0, max(0.0, c / b)) * 100.0, 1) if b > 0 else 0.0
     return (
@@ -234,6 +258,10 @@ def simulate_orders(
             "buy_clamp_high_days": buy_clamp_high_days,
             "sell_clamp_low_days": sell_clamp_low_days,
             "sell_clamp_high_days": sell_clamp_high_days,
+            "total_withdrawn": round(total_withdrawn, 2),
+            "account_mdd_pct": _mdd_pct(account_curve),
+            "stock_mdd_pct": _mdd_pct(stock_curve),
+            "total_mdd_pct": _mdd_pct(total_curve),
         },
     )
 
@@ -556,7 +584,9 @@ def run_band_verification(tickers: list[str], start: str, end: str) -> None:
                         "구간": f"{ticker}:{label}",
                         "모드": mode,
                         "총수익률(%)": metrics["총수익률(%)"],
-                        "최대낙폭(%)": metrics["최대낙폭(%)"],
+                        "계좌MDD(%)": meta["account_mdd_pct"],
+                        "주식가치MDD(%)": meta["stock_mdd_pct"],
+                        "총자산MDD(%)": meta["total_mdd_pct"],
                         "샤프비율": metrics["샤프비율"],
                         "매수/매도": f"{metrics['매수체결']}/{metrics['매도체결']}",
                         "매수클램프(L/H)": f"{meta['buy_clamp_low_days']}/{meta['buy_clamp_high_days']}",
@@ -586,8 +616,14 @@ def run_band_verification(tickers: list[str], start: str, end: str) -> None:
                 "수익률차(pt)": round(
                     float(asym["총수익률(%)"] - sym["총수익률(%)"]), 2
                 ),
-                "MDD차(pt)": round(
-                    float(asym["최대낙폭(%)"] - sym["최대낙폭(%)"]), 2
+                "계좌MDD차(pt)": round(
+                    float(asym["계좌MDD(%)"] - sym["계좌MDD(%)"]), 2
+                ),
+                "주식MDD차(pt)": round(
+                    float(asym["주식가치MDD(%)"] - sym["주식가치MDD(%)"]), 2
+                ),
+                "총자산MDD차(pt)": round(
+                    float(asym["총자산MDD(%)"] - sym["총자산MDD(%)"]), 2
                 ),
                 "샤프차": round(float(asym["샤프비율"] - sym["샤프비율"]), 2),
             }
