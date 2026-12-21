@@ -3,6 +3,7 @@
 ponytail: 체결·인출 규칙(매수 10% 현금, 실현이익 30% 인출)이 실전
 `compute_order_levels()`(수입 = 매도대금 × 50% × H)와 다르므로, 이 스크립트의
 수익률을 실전 성과로 해석하지 말 것. 밴드 모양 비교 전용이다.
+기준선 B 는 실전처럼 고정(매매로 변하지 않음)이고, 최소 1주 유지 규칙을 적용한다.
 """
 
 import argparse
@@ -52,8 +53,10 @@ def run_backtest(
     shares = int((initial_capital - base_target_cash) // first_close)
     cash += (initial_capital - base_target_cash) - (shares * first_close)
 
-    # 기준선(B): 실투자 기준금액(초기 주식 매입액 기준)
-    basis = shares * first_close
+    # 기준선(B): 실전과 동일하게 고정된 기준금액(초기 주식 매입액). 매매해도 변하지 않는다.
+    baseline = shares * first_close
+    # 세금·인출 계산용 평균단가 추적 (기준선 B 와 별개)
+    cost_basis = shares * first_close
     total_withdrawn = 0.0
     total_fees = 0.0
     total_slippage = 0.0
@@ -93,11 +96,11 @@ def run_backtest(
             )
             continue
 
-        # 균형가 E = B / N (보유수량 0이면 현재 종가 사용)
-        center = (basis / shares) if shares > 0 else close
+        # 균형가 E = B / N (최소 1주 유지 규칙으로 보유수량은 항상 1주 이상)
+        center = (baseline / shares) if shares > 0 else close
 
-        # 실전과 동일한 건강도 H = min(1, C ÷ B) (B = basis)
-        health = compute_health(cash, basis)
+        # 실전과 동일한 건강도 H = min(1, C ÷ B) (B = 고정 기준선)
+        health = compute_health(cash, baseline)
         health_raw = max(health, 1e-4)
         min_health = min(min_health, health)
 
@@ -135,7 +138,7 @@ def run_backtest(
                 fee = notional * fee_rate
                 if cash >= notional + fee:
                     cash -= notional + fee
-                    basis += notional
+                    cost_basis += notional
                     shares += qty
                     total_fees += fee
                     total_slippage += slip_cost
@@ -143,15 +146,15 @@ def run_backtest(
                     buy_prices.append(exec_price)
                     action = "BUY"
 
-        # 2) 매도
-        elif close >= sell_limit and shares > 0:
-            qty = max(1, int(shares * sell_frac))
-            qty = min(qty, shares)
+        # 2) 매도 (실전 keep_min_one_share 와 동일하게 최소 1주는 남겨 E 정의 보존)
+        elif close >= sell_limit and shares > 1:
+            max_sellable = shares - 1
+            qty = min(max(1, int(shares * sell_frac)), max_sellable)
             exec_price = close * (1.0 - slip_rate)
             proceeds = qty * exec_price
             slip_cost = qty * (close - exec_price)
             fee = proceeds * fee_rate
-            avg_cost = basis / shares if shares > 0 else exec_price
+            avg_cost = cost_basis / shares if shares > 0 else exec_price
 
             realized_profit = (exec_price - avg_cost) * qty
             tax = max(0.0, realized_profit) * tax_rate
@@ -165,7 +168,7 @@ def run_backtest(
             else:
                 cash += net
 
-            basis = max(0.0, basis - avg_cost * qty)
+            cost_basis = max(0.0, cost_basis - avg_cost * qty)
             shares -= qty
             total_fees += fee
             total_slippage += slip_cost
