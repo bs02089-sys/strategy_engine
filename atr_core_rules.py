@@ -31,7 +31,7 @@ DEFAULT_ATR_PERIOD = 14
 HEALTH_FULL_BUY = 0.35              # Buy factor BM = min(1, H ÷ 35%)
 HEALTH_INCOME_MIN = 0.50            # 건강도 50% 미만이면 수입(income) 없음
 INCOME_RATE = 0.50                  # income = 매도대금 × 50% × H
-DEFAULT_MILESTONE_MULTIPLE = 2.0    # 총자산이 기준선 대비 2.0배 도달 시 마일스톤
+DEFAULT_MILESTONE_MULTIPLE = 2.0    # 평가자산이 총 투자금(total_invested) 대비 2.0배 도달 시 인출 신호
 
 FILL_LABELS = {"loc": "LOC", "limit": "지정가"}
 
@@ -159,6 +159,9 @@ def _parse_ticker_entry(
         )
 
     baseline = float(_require_key(raw, "baseline", ticker))
+    total_invested_raw = raw.get("total_invested")
+    total_invested = float(total_invested_raw) if total_invested_raw is not None else baseline
+
     milestone_mult = float(params.get("milestone_multiple", DEFAULT_MILESTONE_MULTIPLE))
     if milestone_mult <= 0:
         raise ValueError(
@@ -168,6 +171,7 @@ def _parse_ticker_entry(
     state: dict[str, Any] = {
         "ticker": ticker,
         "baseline": baseline,
+        "total_invested": total_invested,
         "shares": int(float(_require_key(raw, "shares", ticker))),
         "operating_cash": float(_require_key(raw, "operating_cash", ticker)),
     }
@@ -380,8 +384,9 @@ def compute_order_levels(
     ref_close: float,
     ref_atr: float,
     cfg: dict[str, Any],
+    total_invested: float | None = None,
 ) -> dict[str, Any]:
-    """단일 종목의 오늘 지정가·정수 수량 계획 및 2배 마일스톤 트리거를 계산한다."""
+    """단일 종목의 오늘 지정가·정수 수량 계획 및 2배 인출 신호를 계산한다."""
     buy_mult = float(cfg["buy_atr_mult"])
     sell_mult = float(cfg["sell_atr_mult"])
     mult_m = float(cfg["multiplier_m"])
@@ -392,6 +397,7 @@ def compute_order_levels(
     safe_cash = max(0.0, float(cash))
     int_shares = int(math.floor(shares))
     anchor_baseline = float(baseline)
+    invested_base = float(total_invested) if total_invested is not None else anchor_baseline
 
     base = effective_baseline(anchor_baseline, cfg)
     atr_pct = (safe_atr / safe_close) if safe_close > 0 else 0.0
@@ -402,12 +408,13 @@ def compute_order_levels(
 
     milestone_mult = float(cfg.get("milestone_multiple", DEFAULT_MILESTONE_MULTIPLE))
     total_equity = round(int_shares * safe_close + safe_cash, 2)
-    milestone_threshold = round(anchor_baseline * milestone_mult, 2)
-    milestone_triggered = anchor_baseline > 0 and total_equity >= milestone_threshold
+    milestone_threshold = round(invested_base * milestone_mult, 2)
+    milestone_triggered = invested_base > 0 and total_equity >= milestone_threshold
 
     plan: dict[str, Any] = {
         "ticker": cfg.get("ticker", ""),
         "state_baseline": round(anchor_baseline, 2),
+        "total_invested": round(invested_base, 2),
         "effective_baseline": round(base, 2),
         "atr_pct": atr_pct,
         "health": health,
@@ -502,6 +509,7 @@ def compute_portfolio_plans(
             ref_close=float(mdata["close"]),
             ref_atr=float(mdata["atr"]),
             cfg=entry.cfg,
+            total_invested=entry.state.get("total_invested"),
         )
         results.append(
             {
