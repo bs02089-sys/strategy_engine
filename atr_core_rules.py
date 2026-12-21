@@ -31,7 +31,7 @@ DEFAULT_ATR_PERIOD = 14
 HEALTH_FULL_BUY = 0.35              # Buy factor BM = min(1, H ÷ 35%)
 HEALTH_INCOME_MIN = 0.50            # 건강도 50% 미만이면 수입(income) 없음
 INCOME_RATE = 0.50                  # income = 매도대금 × 50% × H
-DEFAULT_MILESTONE_MULTIPLE = 2.0    # 기준선 대비 마일스톤 배수 기본값
+DEFAULT_MILESTONE_MULTIPLE = 2.0    # 기준선 대비 주식 평가액 마일스톤 배수 기본값
 
 FILL_LABELS = {"loc": "LOC", "limit": "지정가"}
 
@@ -395,9 +395,10 @@ def compute_order_levels(
     buy_budget = round(tx_size * bm, 2)
 
     milestone_mult = float(cfg.get("milestone_multiple", DEFAULT_MILESTONE_MULTIPLE))
-    total_equity = round(int_shares * safe_close + safe_cash, 2)
+    position_value = round(int_shares * safe_close, 2)
+    total_equity = round(position_value + safe_cash, 2)
     milestone_threshold = round(anchor_baseline * milestone_mult, 2)
-    milestone_triggered = anchor_baseline > 0 and anchor_baseline >= milestone_threshold
+    milestone_triggered = anchor_baseline > 0 and position_value >= milestone_threshold
 
     plan: dict[str, Any] = {
         "ticker": cfg.get("ticker", ""),
@@ -421,6 +422,7 @@ def compute_order_levels(
         "band_mode": "",
         "band_h_buy": 1.0,
         "band_h_sell": 1.0,
+        "position_value": position_value,
         "total_equity": total_equity,
         "milestone_threshold": milestone_threshold,
         "milestone_triggered": milestone_triggered,
