@@ -12,8 +12,7 @@
     "keep_min_one_share": true,
     "band_mode": "asymmetric_clamped",
     "band_clamp_low": 0.5,
-    "band_clamp_high": 1.8,
-    "shadow_band_enabled": true
+    "band_clamp_high": 1.8
   },
   "TQQQ": {
     "baseline": 9129.87,
@@ -28,7 +27,6 @@
     "keep_min_one_share": true,
     "band_mode": "symmetric",
     "band_clamp_low": 0.5,
-    "band_clamp_high": 1.8,
-    "shadow_band_enabled": true
+    "band_clamp_high": 1.8
   }
 }

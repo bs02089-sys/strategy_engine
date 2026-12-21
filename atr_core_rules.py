@@ -40,7 +40,6 @@ class BandProfile:
     mode: str = "symmetric"  # "symmetric" | "asymmetric_clamped"
     clamp_low: float = 0.5
     clamp_high: float = 1.8
-    shadow_enabled: bool = True
 
 
 DEFAULT_BAND_PROFILES: dict[str, BandProfile] = {
@@ -48,13 +47,11 @@ DEFAULT_BAND_PROFILES: dict[str, BandProfile] = {
         mode="asymmetric_clamped",
         clamp_low=0.5,
         clamp_high=1.8,
-        shadow_enabled=True,
     ),
     "TQQQ": BandProfile(
         mode="symmetric",
         clamp_low=0.5,
         clamp_high=1.8,
-        shadow_enabled=True,
     ),
 }
 
@@ -184,9 +181,6 @@ def _parse_ticker_entry(
         "band_mode": parse_band_mode(params.get("band_mode"), ticker),
         "band_clamp_low": clamp_low,
         "band_clamp_high": clamp_high,
-        "shadow_band_enabled": bool(
-            params.get("shadow_band_enabled", default_prof.shadow_enabled)
-        ),
     }
     cfg["baseline_mode"] = "constant" if cfg["use_constant_baseline"] else "card"
     return TickerEntry(ticker=ticker, state=state, cfg=cfg)
@@ -370,43 +364,6 @@ def band_health_multipliers(
     return 1.0, 1.0
 
 
-def compute_shadow_band(
-    e_price: float,
-    atr: float,
-    buy_mult: float,
-    sell_mult: float,
-    health: float,
-    band_mode: str,
-    clamp_low: float = 0.5,
-    clamp_high: float = 1.8,
-) -> dict[str, Any]:
-    """실주문과 반대 모드의 프로필 밴드 Shadow 호가를 계산한다."""
-    mode = band_mode if band_mode in {"symmetric", "asymmetric_clamped"} else "symmetric"
-    if mode == "asymmetric_clamped":
-        shadow_mode = "symmetric"
-        shadow_label = "symmetric_ref"
-    else:
-        shadow_mode = "asymmetric_clamped"
-        shadow_label = "asym_clamped_ref"
-    h_buy, h_sell = band_health_multipliers(health, shadow_mode, clamp_low, clamp_high)
-    alt_buy_mult = buy_mult * h_buy
-    alt_sell_mult = sell_mult * h_sell
-
-    raw_buy = e_price - alt_buy_mult * atr
-    raw_sell = e_price + alt_sell_mult * atr
-    return {
-        "band_mode": mode,
-        "shadow_mode": shadow_mode,
-        "shadow_label": shadow_label,
-        "h_buy_mult": round(h_buy, 4),
-        "h_sell_mult": round(h_sell, 4),
-        "shadow_buy_limit": round(raw_buy, 2) if e_price > 0 and raw_buy > 0 else 0.0,
-        "shadow_sell_limit": round(raw_sell, 2) if e_price > 0 else 0.0,
-        "ref_buy_mult": round(buy_mult, 4),
-        "ref_sell_mult": round(sell_mult, 4),
-    }
-
-
 def compute_order_levels(
     baseline: float,
     shares: float,
@@ -455,7 +412,6 @@ def compute_order_levels(
         "band_mode": "",
         "band_h_buy": 1.0,
         "band_h_sell": 1.0,
-        "shadow": {},
         "notes": [],
     }
 
@@ -476,16 +432,6 @@ def compute_order_levels(
     plan["band_mode"] = band_mode
     plan["band_h_buy"] = round(h_buy, 4)
     plan["band_h_sell"] = round(h_sell, 4)
-    plan["shadow"] = compute_shadow_band(
-        e_price=e_price,
-        atr=safe_atr,
-        buy_mult=buy_mult,
-        sell_mult=sell_mult,
-        health=health,
-        band_mode=band_mode,
-        clamp_low=clamp_low,
-        clamp_high=clamp_high,
-    )
 
     raw_buy_limit = e_price - buy_mult * h_buy * safe_atr
     if raw_buy_limit <= 0:
