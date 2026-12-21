@@ -467,8 +467,8 @@ def run_regime_analysis(
             start += ROLL_STEP
             continue
         b, s = fixed_pair
-        fixed_m, _ = _evaluate(win, ticker, b, s, multiplier_m, regime_pairs=None)
-        reg_m, _ = _evaluate(win, ticker, b, s, multiplier_m, regime_pairs=mapping)
+        fixed_m, _ = _evaluate(ticker, win, b, s, multiplier_m, regime_pairs=None)
+        reg_m, _ = _evaluate(ticker, win, b, s, multiplier_m, regime_pairs=mapping)
         rows.append(
             {
                 "종목": ticker,
