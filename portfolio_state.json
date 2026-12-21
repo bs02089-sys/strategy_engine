@@ -8,6 +8,8 @@
       "sell_atr_mult": 0.5,
       "multiplier_m": 0.25,
       "milestone_multiple": 2.0,
+      "high_withdraw_drawdown_pct": 0.05,
+      "high_lookback_days": 252,
       "band_mode": "asymmetric_clamped",
       "band_clamp_low": 0.5,
       "band_clamp_high": 1.8
@@ -22,6 +24,8 @@
       "sell_atr_mult": 1.5,
       "multiplier_m": 0.25,
       "milestone_multiple": 2.0,
+      "high_withdraw_drawdown_pct": 0.05,
+      "high_lookback_days": 252,
       "band_mode": "symmetric",
       "band_clamp_low": 0.5,
       "band_clamp_high": 1.8
