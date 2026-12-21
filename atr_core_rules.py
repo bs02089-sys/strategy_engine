@@ -32,6 +32,7 @@ HEALTH_FULL_BUY = 0.35              # Buy factor BM = min(1, H ÷ 35%)
 HEALTH_INCOME_MIN = 0.50            # 건강도 50% 미만이면 수입(income) 없음
 INCOME_RATE = 0.50                  # income = 매도대금 × 50% × H
 DEFAULT_MILESTONE_MULTIPLE = 2.0    # 기준선 대비 주식 평가액 마일스톤 배수 기본값
+DEFAULT_HIGH_LOOKBACK_DAYS = 252    # 고점 되돌림 인출 신호용 최근 고점 기간(거래일)
 
 FILL_LABELS = {"loc": "LOC", "limit": "지정가"}
 
@@ -164,6 +165,17 @@ def _parse_ticker_entry(
         raise ValueError(
             f"[{ticker}] milestone 설정이 유효하지 않습니다: {milestone_mult}"
         )
+    # 고점 되돌림 인출 신호: 0 이면 꺼짐 (기본)
+    high_dd = float(params.get("high_withdraw_drawdown_pct", 0.0) or 0.0)
+    if not (0.0 <= high_dd < 1.0):
+        raise ValueError(
+            f"[{ticker}] high_withdraw_drawdown_pct 는 0 이상 1 미만이어야 합니다: {high_dd}"
+        )
+    high_lookback = int(params.get("high_lookback_days", DEFAULT_HIGH_LOOKBACK_DAYS))
+    if high_lookback <= 0:
+        raise ValueError(
+            f"[{ticker}] high_lookback_days 는 1 이상의 정수여야 합니다: {high_lookback}"
+        )
 
     state: dict[str, Any] = {
         "ticker": ticker,
@@ -190,6 +202,8 @@ def _parse_ticker_entry(
         "band_clamp_low": clamp_low,
         "band_clamp_high": clamp_high,
         "milestone_multiple": milestone_mult,
+        "high_withdraw_drawdown_pct": high_dd,
+        "high_lookback_days": high_lookback,
     }
     cfg["baseline_mode"] = "constant" if cfg["use_constant_baseline"] else "card"
     return TickerEntry(ticker=ticker, state=state, cfg=cfg)
@@ -288,6 +302,11 @@ def fetch_ohlc(ticker: str, period: str) -> pd.DataFrame:
     return df
 
 
+def rolling_high_series(close: pd.Series, lookback: int) -> pd.Series:
+    """각 봉까지 최근 lookback개 종가의 최고값 (고점 되돌림 신호용)."""
+    return close.rolling(lookback, min_periods=1).max()
+
+
 def attach_wilder_atr(raw_df: pd.DataFrame, atr_period: int) -> pd.DataFrame:
     """Wilder ATR 을 'ATR' 컬럼으로 붙인다 (워밍업 구간은 제거)."""
     if atr_period <= 0:
@@ -374,8 +393,16 @@ def compute_order_levels(
     ref_close: float,
     ref_atr: float,
     cfg: dict[str, Any],
+    rolling_high: float | None = None,
+    prev_rolling_high: float | None = None,
+    prev_close: float | None = None,
 ) -> dict[str, Any]:
-    """단일 종목의 오늘 지정가·정수 수량 계획 및 인출 신호를 계산한다."""
+    """단일 종목의 오늘 지정가·정수 수량 계획 및 인출 신호를 계산한다.
+
+    인출 신호 = 마일스톤(주식 평가액 ≥ B × milestone_multiple) OR
+    고점 되돌림(종가가 최근 N일 최고 종가 × (1 − d) 이하로 '처음' 내려온 날).
+    고점 되돌림은 cfg['high_withdraw_drawdown_pct'] > 0 이고 전일 고점·전전일 값이 있을 때만 평가한다.
+    """
     buy_mult = float(cfg["buy_atr_mult"])
     sell_mult = float(cfg["sell_atr_mult"])
     mult_m = float(cfg["multiplier_m"])
@@ -399,6 +426,26 @@ def compute_order_levels(
     total_equity = round(position_value + safe_cash, 2)
     milestone_threshold = round(base * milestone_mult, 2)
     milestone_triggered = base > 0 and position_value >= milestone_threshold
+
+    high_dd = float(cfg.get("high_withdraw_drawdown_pct", 0.0) or 0.0)
+    high_threshold = 0.0
+    high_triggered = False
+    if (
+        high_dd > 0
+        and rolling_high is not None
+        and prev_rolling_high is not None
+        and prev_close is not None
+        and safe_close > 0
+        and float(prev_close) > 0
+        and float(rolling_high) > 0
+        and float(prev_rolling_high) > 0
+    ):
+        high_threshold = round(float(rolling_high) * (1.0 - high_dd), 2)
+        today_below = safe_close <= float(rolling_high) * (1.0 - high_dd)
+        prev_below = float(prev_close) <= float(prev_rolling_high) * (1.0 - high_dd)
+        # ponytail: '내려온 첫날'만 발동 — 전일 비교로 반복을 막아 별도 상태 필드가 필요 없다
+        high_triggered = today_below and not prev_below
+    withdraw_triggered = milestone_triggered or high_triggered
 
     plan: dict[str, Any] = {
         "ticker": cfg.get("ticker", ""),
@@ -426,6 +473,9 @@ def compute_order_levels(
         "total_equity": total_equity,
         "milestone_threshold": milestone_threshold,
         "milestone_triggered": milestone_triggered,
+        "high_withdraw_threshold": high_threshold,
+        "high_withdraw_triggered": high_triggered,
+        "withdraw_triggered": withdraw_triggered,
         "notes": [],
     }
 
@@ -498,6 +548,9 @@ def compute_portfolio_plans(
             ref_close=float(mdata["close"]),
             ref_atr=float(mdata["atr"]),
             cfg=entry.cfg,
+            rolling_high=mdata.get("rolling_high"),
+            prev_rolling_high=mdata.get("prev_rolling_high"),
+            prev_close=mdata.get("prev_close"),
         )
         results.append(
             {

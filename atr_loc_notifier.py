@@ -28,6 +28,7 @@ from atr_core_rules import (
     download_daily_raw,
     load_dotenv,
     load_portfolio_entries,
+    rolling_high_series,
     summarize_portfolio_plans,
 )
 
@@ -146,10 +147,20 @@ def fetch_market_map(
         date_str = as_of_date.isoformat()
         last_bar_date = f"{atr_df.index[-1]:%Y-%m-%d}"
 
+        # 고점 되돌림 신호 입력: 확정 일봉 종가 기준 최근 고점. 오늘(close_px)은 마지막 확정 봉 다음 날이다.
+        high_lookback = int(entry.cfg.get("high_lookback_days", 252))
+        highs = rolling_high_series(atr_df["Close"].astype(float), high_lookback)
+        rolling_high = float(highs.iloc[-1]) if len(highs) >= 1 else None
+        prev_rolling_high = float(highs.iloc[-2]) if len(highs) >= 2 else None
+        prev_close = float(atr_df["Close"].iloc[-1]) if len(atr_df) >= 1 else None
+
         market_map[ticker] = {
             "df": atr_df,
             "date": date_str,
             "last_bar_date": last_bar_date,
+            "rolling_high": rolling_high,
+            "prev_rolling_high": prev_rolling_high,
+            "prev_close": prev_close,
             "is_stale": is_stale,
             "used_fallback": fallback_px is not None,
             "close": close_px,
@@ -231,6 +242,15 @@ def _format_single_item(item: dict[str, Any], generated_str: str) -> str:
         lines.append(
             f"  * [{milestone_mult:g}배 인출 신호] 주식 평가액(${position_value:,.2f})이"
             f" 기준선 {milestone_mult:g}배(${milestone_threshold:,.2f}) 도달 — 현금 인출 검토"
+        )
+
+    if bool(plan.get("high_withdraw_triggered", False)):
+        high_dd = float(cfg.get("high_withdraw_drawdown_pct", 0.0))
+        high_lookback = int(cfg.get("high_lookback_days", 252))
+        high_threshold = float(plan.get("high_withdraw_threshold", 0.0))
+        lines.append(
+            f"  * [고점 되돌림 인출 신호] 종가(${close_px:,.2f})가 {high_lookback}일 고점 대비"
+            f" {high_dd * 100:.1f}% 아래(${high_threshold:,.2f})로 처음 내려옴 — 현금 인출 검토"
         )
 
     return "\n".join(lines)
