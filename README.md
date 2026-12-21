@@ -42,13 +42,13 @@
 | 매수 LOC 지정가 | `E − buy_atr_mult × h_buy × ATR` (0 이하면 매수 없음) |
 | 매도 LOC 지정가 | `E + sell_atr_mult × h_sell × ATR` |
 | 예상수입 | `매도대금 × 50% × H` (H < 50% 이면 0) |
-| 인출 신호 | `보유수량 × 종가 ≥ 유효 기준선 B × milestone_multiple` |
+| 인출 신호 | `보유수량 × 종가 ≥ 유효 기준선 B × milestone_multiple` **OR** 고점 되돌림(종가 ≤ 최근 N일 최고 종가 × (1 − d)로 처음 내려온 날) |
 
 - ATR은 `attach_wilder_atr()`의 **Wilder ATR14**를 씁니다.
 - 종목 설정은 `portfolio_state.json`에 있습니다 (`baseline` · `shares` · `operating_cash` ·
   `buy_atr_mult` · `sell_atr_mult` · `multiplier_m` · `execution_mode` · `atr_period` ·
   `use_constant_baseline` · `keep_min_one_share` · `band_mode` · `band_clamp_low` ·
-  `band_clamp_high` · `milestone_multiple`).
+  `band_clamp_high` · `milestone_multiple` · `high_withdraw_drawdown_pct`(기본 0 = 고점 되돌림 신호 꺼짐) · `high_lookback_days`(기본 252)).
 - 알림 메시지에 적용 밴드와 배율(`h_buy`/`h_sell`)을 표시합니다. Discord 2000자 제한을 넘으면 메시지를 나눠 보냅니다.
 
 ### 데이터 기준일과 경고
@@ -67,14 +67,15 @@
 ```bash
 python3 atr_core_backtest.py              # 전체: 스윕 · M 비교 · 레짐 롤링 · 밴드 검증
 python3 atr_core_backtest.py --only band  # 대칭 vs 비대칭 밴드 검증만
-python3 atr_core_backtest.py --only sweep # 승수 조합 스윕만 (m / regime 선택 가능)
+python3 atr_core_backtest.py --only sweep # 승수 조합 스윕만 (m / regime / withdraw 선택 가능)
 python3 health_threshold_backtest.py      # 현금건강도 임계치 6년 검증
 ```
 
 - 체결 판정은 LOC 규칙과 같습니다 — **종가 ≤ 매수 지정가 / 종가 ≥ 매도 지정가일 때 종가로 체결**.
 - 모든 백테스트가 실전 `compute_order_levels()` 규칙(수입·최소 1주 유지·고정 기준선 B)을 씁니다.
 - 생성 파일: `atr_mult_sweep_comparison.csv` · `atr_multiplier_m_comparison.csv` ·
-  `atr_regime_rolling_comparison.csv` · `atr_band_comparison.csv`.
+  `atr_regime_rolling_comparison.csv` · `atr_band_comparison.csv` · `atr_withdraw_comparison.csv`.
+- `--only withdraw` 는 인출 신호 비교입니다(신호 없음 / 마일스톤만 / 고점 되돌림만 / OR, d=3·5·10%).
 - 승수 스윕은 `vectorbt`를 씁니다(현재 `requirements.txt` 고정 목록에는 없음).
 
 ---

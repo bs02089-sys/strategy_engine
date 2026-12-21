@@ -259,11 +259,12 @@ def simulate_orders(
             order_prices.loc[idx] = day_close
             sell_fills += 1
 
-        # 인출 신호(마일스톤 OR 고점 되돌림): 보통 매도 수량만큼 종가에 팔아 수입만 인출
+        # 인출 신호(마일스톤 OR 고점 되돌림): 보통 매도 수량만큼 종가에 추가로 팔아 수입만 인출
+        # (같은 날 매수 체결이 있으면 건너뛴다)
         if (
             withdraw_mode != "none"
             and bool(plan.get("withdraw_triggered", False))
-            and float(order_sizes.loc[idx]) >= 0
+            and float(order_sizes.loc[idx]) <= 0
         ):
             max_sellable = max(0, n - 1) if KEEP_MIN_ONE_SHARE else n
             w_qty = min(max_sellable, int(plan["sell_qty"]))
