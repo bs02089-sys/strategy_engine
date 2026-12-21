@@ -219,19 +219,11 @@ def _format_single_item(item: dict[str, Any], generated_str: str) -> str:
     for note in plan.get("notes") or []:
         lines.append(f"  * 참고: {note}")
 
-    sweep_triggered = bool(plan.get("sweep_triggered", False))
     milestone_triggered = bool(plan.get("milestone_triggered", False))
-    sweep_threshold = float(plan.get("sweep_threshold", 0.0))
-    sweep_excess = float(plan.get("sweep_excess", 0.0))
     total_equity = float(plan.get("total_equity", 0.0))
     milestone_threshold = float(plan.get("milestone_threshold", 0.0))
     milestone_mult = float(cfg.get("milestone_multiple", 2.0))
 
-    if sweep_triggered:
-        lines.append(
-            f"  * [초과현금 인출] 운영현금(${cash:,.2f})이 기준선 150%(${sweep_threshold:,.2f}) 초과"
-            f" (초과분 ${sweep_excess:,.2f}) — 초과 현금 일부 인출 요망"
-        )
     if milestone_triggered:
         lines.append(
             f"  * [{milestone_mult:g}배 목표 달성] 총자산(${total_equity:,.2f})이"
