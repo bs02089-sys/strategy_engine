@@ -1,7 +1,6 @@
 {
   "SOXL": {
     "baseline": 9968.49,
-    "total_invested": 9968.49,
     "shares": 209,
     "operating_cash": 12807.28,
     "strategy_config": {
@@ -13,7 +12,6 @@
   },
   "TQQQ": {
     "baseline": 9129.87,
-    "total_invested": 9129.87,
     "shares": 165,
     "operating_cash": 2681.64,
     "strategy_config": {
