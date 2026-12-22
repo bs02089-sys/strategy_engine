@@ -1,40 +1,35 @@
 {
-  "timestamp": "2026-12-19T01:04:53.499349",
-  "total_score": 2,
-  "degraded_signals": [
-    "Yield Curve Inversion",
-    "Credit Spread",
-    "Fed Policy Cycle",
-    "Leading Indicators"
-  ],
+  "timestamp": "2026-12-22T03:05:32.872107",
+  "total_score": 4,
+  "degraded_signals": [],
   "signals": [
     {
       "name": "Yield Curve Inversion",
       "score": 0,
-      "detail": "Yield Curve data sync error (HTTPError: 403 Client Error: Forbidden for url: https://fred.stlouisfed.org/graph/fredgraph.csv?id=T10Y2Y&cosd=2024-12-19&coed=2026-12-19)",
+      "detail": "Normal (+0.16%p) (+0)",
       "group": "leading",
-      "data_ok": false
+      "data_ok": true
     },
     {
       "name": "Market Breadth",
       "score": 0,
-      "detail": "Market breadth stable (+0) | Market balance maintained (RSP/SPY ratio -0.0%) (+0)",
+      "detail": "Market breadth stable (+0) | Market balance maintained (RSP/SPY ratio -0.3%) (+0)",
       "group": "confirm",
       "data_ok": true
     },
     {
       "name": "Credit Spread",
       "score": 0,
-      "detail": "Credit Spread data sync error (HTTPError: 403 Client Error: Forbidden for url: https://fred.stlouisfed.org/graph/fredgraph.csv?id=BAMLH0A0HYM2&cosd=2024-12-19&coed=2026-12-19)",
+      "detail": "HY stable (3.65%) (+0) | IG stable (0.97%) (+0)",
       "group": "confirm",
-      "data_ok": false
+      "data_ok": true
     },
     {
       "name": "Fed Policy Cycle",
-      "score": 0,
-      "detail": "Fed Cycle data sync error (HTTPError: 403 Client Error: Forbidden for url: https://fred.stlouisfed.org/graph/fredgraph.csv?id=FEDFUNDS&cosd=2018-12-21&coed=2026-12-19)",
+      "score": 2,
+      "detail": "High risk zone: 6m since most recent cut (2026-05) (+2)",
       "group": "leading",
-      "data_ok": false
+      "data_ok": true
     },
     {
       "name": "Valuation Overheat",
@@ -46,14 +41,14 @@
     {
       "name": "Leading Indicators",
       "score": 0,
-      "detail": "Activity/Sahm data sync error (HTTPError: 403 Client Error: Forbidden for url: https://fred.stlouisfed.org/graph/fredgraph.csv?id=USPHCI&cosd=2024-12-19&coed=2026-12-19)",
+      "detail": "경제활동 확장 (동행지수 YoY +2.1%) (+0) | Sahm Rule normal (-0.03%p) (+0)",
       "group": "confirm",
-      "data_ok": false
+      "data_ok": true
     },
     {
       "name": "Momentum Strategy",
       "score": 0,
-      "detail": "SPX momentum healthy (5.8%) (+0) | Growth sectors lead (+3.1% gap) (+0)",
+      "detail": "SPX momentum healthy (10.0%) (+0) | Growth sectors lead (+3.6% gap) (+0)",
       "group": "confirm",
       "data_ok": true
     }
