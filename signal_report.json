@@ -1,12 +1,12 @@
 {
-  "timestamp": "2026-12-22T03:05:32.872107",
+  "timestamp": "2026-12-23T01:59:54.645441",
   "total_score": 4,
   "degraded_signals": [],
   "signals": [
     {
       "name": "Yield Curve Inversion",
       "score": 0,
-      "detail": "Normal (+0.16%p) (+0)",
+      "detail": "Normal (+0.17%p) (+0)",
       "group": "leading",
       "data_ok": true
     },
@@ -20,7 +20,7 @@
     {
       "name": "Credit Spread",
       "score": 0,
-      "detail": "HY stable (3.65%) (+0) | IG stable (0.97%) (+0)",
+      "detail": "HY stable (3.57%) (+0) | IG stable (0.96%) (+0)",
       "group": "confirm",
       "data_ok": true
     },
