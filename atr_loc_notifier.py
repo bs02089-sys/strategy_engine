@@ -93,6 +93,49 @@ def _latest_fast_price(ticker: str, expected_date: date | None = None) -> float 
     return None
 
 
+def _official_daily_bar(
+    ticker: str,
+    expected_date: date,
+    prev_close: float | None = None,
+) -> dict[str, float] | None:
+    """기대 거래일 일봉의 Close가 야후에서 비었을 때 확정 시세로 그 봉을 복원한다.
+
+    history_metadata 의 regularMarketTime 이 기대 거래일과 같고, previousClose 가
+    직전 확정 봉 종가와 이어질 때만 fast_info 의 open/dayHigh/dayLow/lastPrice 를 쓴다.
+    """
+    try:
+        tk = yf.Ticker(ticker)
+        meta = tk.history_metadata or {}
+        ts = meta.get("regularMarketTime")
+        close = meta.get("regularMarketPrice")
+        if ts is None or close is None or float(close) <= 0:
+            return None
+        ts_dt = pd.Timestamp(ts)
+        if ts_dt.tzinfo is not None:
+            ts_dt = ts_dt.tz_convert(ET_TZ)
+        if ts_dt.date() != expected_date:
+            return None
+        meta_prev = meta.get("previousClose")
+        if (
+            prev_close is not None
+            and meta_prev is not None
+            and abs(float(meta_prev) - float(prev_close))
+            > max(0.01, float(prev_close) * 0.001)
+        ):
+            return None
+        info = tk.fast_info
+        get = info.get if hasattr(info, "get") else lambda k: getattr(info, k, None)
+        o, h, l = get("open"), get("dayHigh"), get("dayLow")
+        if o is None or h is None or l is None:
+            return None
+        o, h, l, c = float(o), float(h), float(l), float(close)
+        if min(o, h, l) <= 0 or h < l or not (l <= c <= h):
+            return None
+        return {"Open": o, "High": h, "Low": l, "Close": c}
+    except Exception:
+        return None
+
+
 def fetch_verified_ohlc(
     ticker: str,
     period: str,
@@ -135,6 +178,13 @@ def fetch_verified_ohlc(
         raise RuntimeError(f"{ticker} OHLC 데이터를 불러오지 못했습니다.")
 
     last_date = last_df.index[-1].date()
+    if last_date < expected_date:
+        bar = _official_daily_bar(ticker, expected_date, float(last_df["Close"].iloc[-1]))
+        if bar is not None:
+            # ponytail: 야후 일봉 Close 누락을 확정 시세 1봉으로 복원 — 기다리지 않고 ATR에 반영
+            row = pd.DataFrame([bar], index=pd.DatetimeIndex([pd.Timestamp(expected_date)]))
+            last_df = pd.concat([last_df, row])
+            return last_df, expected_date, False, None
     fallback_px = _latest_fast_price(ticker, expected_date)
     if fallback_px is not None and last_date < expected_date:
         return last_df, expected_date, True, float(fallback_px)
