@@ -60,8 +60,28 @@ def expected_latest_trading_date(now_kst: datetime | None = None) -> date:
     return _last_market_day(d)
 
 
-def _latest_fast_price(ticker: str) -> float | None:
-    """일봉 마지막 봉이 지연될 때 fast_info 기준 최근 시세를 보조로 가져온다."""
+def _latest_fast_price(ticker: str, expected_date: date | None = None) -> float | None:
+    """일봉 마지막 봉이 지연될 때 최근 시세를 보조로 가져온다.
+
+    history_metadata 의 regularMarketTime 이 기대 거래일과 같을 때만 쓴다 —
+    프리마켓·애프터마켓 등 다른 날짜의 가격을 기대일 종가로 붙이지 않는다.
+    """
+    try:
+        tk = yf.Ticker(ticker)
+        meta = tk.history_metadata or {}
+        px = meta.get("regularMarketPrice")
+        ts = meta.get("regularMarketTime")
+        if px is not None and float(px) > 0:
+            if expected_date is None or ts is None:
+                return float(px)
+            ts_dt = pd.Timestamp(ts)
+            if ts_dt.tzinfo is not None:
+                ts_dt = ts_dt.tz_convert(ET_TZ)
+            if ts_dt.date() == expected_date:
+                return float(px)
+            return None
+    except Exception:
+        pass
     try:
         info = yf.Ticker(ticker).fast_info
         for key in ("lastPrice", "regularMarketPrice"):
@@ -115,7 +135,7 @@ def fetch_verified_ohlc(
         raise RuntimeError(f"{ticker} OHLC 데이터를 불러오지 못했습니다.")
 
     last_date = last_df.index[-1].date()
-    fallback_px = _latest_fast_price(ticker)
+    fallback_px = _latest_fast_price(ticker, expected_date)
     if fallback_px is not None and last_date < expected_date:
         return last_df, expected_date, True, float(fallback_px)
 
@@ -226,11 +246,14 @@ def _format_single_item(item: dict[str, Any], generated_str: str) -> str:
         if bool(item.get("used_fallback", False)):
             lines.insert(
                 1,
-                f"  * 주의: 일봉 최신일({last_bar_date}) 미확정 — {close_date} 보조 시세 반영됨"
-                f" (ATR14는 {last_bar_date} 기준)",
+                f"  * 주의: 일봉 확정일({last_bar_date}) 기준 — {close_date} 일봉 미확정, 보조 시세 반영됨"
+                f" (ATR{atr_period}는 {last_bar_date} 기준)",
             )
         else:
-            lines.insert(1, f"  * 주의: 일봉 최신일({last_bar_date}) 지연 — 보조 시세 없음")
+            lines.insert(
+                1,
+                f"  * 주의: 일봉 확정일({last_bar_date}) 기준 — {close_date} 일봉 지연, 보조 시세 없음",
+            )
 
     for note in plan.get("notes") or []:
         lines.append(f"  * 참고: {note}")

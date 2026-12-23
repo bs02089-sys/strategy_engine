@@ -48,9 +48,11 @@ Not lazy about: input validation at trust boundaries, error handling that preven
   📅 **거래일 판정은 NYSE 달력(`pandas_market_calendars`)**: `expected_latest_trading_date()`가
   주말·미국 휴장일을 건너뛰고 마지막 거래일을 고릅니다(ET 16:00 이전이면 직전 거래일).
   🧱 **미확정 일봉 처리**: 마지막 일봉 `Close`가 `NaN`이면 그 봉을 버리지 않고 직전 확정 봉으로
-  ATR을 계산하되, `fast_info`의 `lastPrice`/`regularMarketPrice`를 **보조 시세**로 써서 기대 거래일의
-  종가로 표시합니다. 메시지에는 "일봉 최신일(확정일) 미확정 — 기대일 보조 시세 반영됨
-  (ATR14는 확정일 기준)" 경고가 붙습니다. 보조 시세가 없으면 "보조 시세 없음" 경고를 냅니다.
+  ATR을 계산하되, `history_metadata`의 `regularMarketPrice`(시세 날짜 `regularMarketTime`이
+  기대 거래일과 같을 때만 — 프리마켓/애프터마켓 가격 혼입 방지)를 **보조 시세**로 써서 기대 거래일의
+  종가로 표시합니다. 메타데이터를 못 얻으면 `fast_info`의 `lastPrice`/`regularMarketPrice`로 폴백합니다.
+  메시지에는 "일봉 확정일(확정일) 기준 — 기대일 일봉 미확정, 보조 시세 반영됨
+  (ATR{atr_period}는 확정일 기준)" 경고가 붙습니다. 보조 시세가 없으면 "보조 시세 없음" 경고를 냅니다.
   ⚠️ 직전 확정 봉의 Close를 보조 시세로 덮어쓰지 말 것(과거 봉 훼손 + 날짜 착각).
   다운로드 함수는 `download_daily_raw()` 하나만 씁니다.
   LOC 체결 규칙: 마감가 ≤ 매수 지정가 / 마감가 ≥ 매도 지정가일 때 **종가로 체결** — 백테스트
