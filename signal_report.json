@@ -1,6 +1,6 @@
 {
-  "timestamp": "2026-12-25T02:14:13.718061",
-  "total_score": 5,
+  "timestamp": "2026-12-26T02:05:41.017353",
+  "total_score": 4,
   "degraded_signals": [],
   "signals": [
     {
@@ -12,8 +12,8 @@
     },
     {
       "name": "Market Breadth",
-      "score": 1,
-      "detail": "Market breadth stable (+0) | Concentration risk high (RSP/SPY ratio -2.2%) (+1)",
+      "score": 0,
+      "detail": "Market breadth stable (+0) | Market balance maintained (RSP/SPY ratio -1.8%) (+0)",
       "group": "confirm",
       "data_ok": true
     },
@@ -48,7 +48,7 @@
     {
       "name": "Momentum Strategy",
       "score": 0,
-      "detail": "SPX momentum healthy (9.7%) (+0) | Growth sectors lead (+2.1% gap) (+0)",
+      "detail": "SPX momentum healthy (10.7%) (+0) | Growth sectors lead (+4.7% gap) (+0)",
       "group": "confirm",
       "data_ok": true
     }
