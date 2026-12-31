@@ -2,7 +2,7 @@
   "SOXL": {
     "baseline": 9968.49,
     "shares": 209,
-    "operating_cash": 11807.28,
+    "operating_cash": 11808.96,
     "strategy_config": {
       "buy_atr_mult": 2.0,
       "sell_atr_mult": 0.5,
@@ -18,7 +18,7 @@
   "TQQQ": {
     "baseline": 9129.87,
     "shares": 165,
-    "operating_cash": 3681.64,
+    "operating_cash": 3708.95,
     "strategy_config": {
       "buy_atr_mult": 1.5,
       "sell_atr_mult": 1.5,
